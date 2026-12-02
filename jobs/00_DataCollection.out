@@ -1,52 +1,66 @@
 
 
 processing file: 00_DataCollection.Rmd
-1/44                   
-2/44 [unnamed-chunk-1] 
-3/44                   
-4/44 [unnamed-chunk-2] 
-5/44                   
-6/44 [unnamed-chunk-3] 
-7/44                   
-8/44 [unnamed-chunk-4] 
-9/44                   
-10/44 [unnamed-chunk-5] 
-11/44                   
-12/44 [unnamed-chunk-6] 
-13/44                   
-14/44 [unnamed-chunk-7] 
-15/44                   
-16/44 [unnamed-chunk-8] 
-17/44                   
-18/44 [unnamed-chunk-9] 
-19/44                   
-20/44 [unnamed-chunk-10]
-21/44                   
-22/44 [unnamed-chunk-11]
-23/44                   
-24/44 [unnamed-chunk-12]
-25/44                   
-26/44 [unnamed-chunk-13]
-27/44                   
-28/44 [unnamed-chunk-14]
-29/44                   
-30/44 [unnamed-chunk-15]
-31/44                   
-32/44 [unnamed-chunk-16]
-33/44                   
-34/44 [unnamed-chunk-17]
-35/44                   
-36/44 [unnamed-chunk-18]
-37/44 [unnamed-chunk-19]
-38/44 [unnamed-chunk-20]
-39/44                   
-40/44 [unnamed-chunk-21]
-41/44                   
-42/44 [unnamed-chunk-22]
-43/44 [unnamed-chunk-23]
-44/44                   
+1/58                   
+2/58 [unnamed-chunk-1] 
+3/58                   
+4/58 [unnamed-chunk-2] 
+5/58                   
+6/58 [unnamed-chunk-3] 
+7/58                   
+8/58 [unnamed-chunk-4] 
+9/58                   
+10/58 [unnamed-chunk-5] 
+11/58                   
+12/58 [unnamed-chunk-6] 
+13/58                   
+14/58 [unnamed-chunk-7] 
+15/58                   
+16/58 [unnamed-chunk-8] 
+17/58                   
+18/58 [unnamed-chunk-9] 
+19/58                   
+20/58 [unnamed-chunk-10]
+21/58                   
+22/58 [unnamed-chunk-11]
+23/58                   
+24/58 [unnamed-chunk-12]
+25/58                   
+26/58 [unnamed-chunk-13]
+27/58                   
+28/58 [unnamed-chunk-14]
+29/58                   
+30/58 [unnamed-chunk-15]
+31/58                   
+32/58 [unnamed-chunk-16]
+33/58                   
+34/58 [unnamed-chunk-17]
+35/58                   
+36/58 [unnamed-chunk-18]
+37/58 [unnamed-chunk-19]
+38/58 [unnamed-chunk-20]
+39/58                   
+40/58 [unnamed-chunk-21]
+41/58                   
+42/58 [unnamed-chunk-22]
+43/58 [unnamed-chunk-23]
+44/58                   
+45/58 [unnamed-chunk-24]
+46/58                   
+47/58 [unnamed-chunk-25]
+48/58                   
+49/58 [unnamed-chunk-26]
+50/58                   
+51/58 [unnamed-chunk-27]
+52/58                   
+53/58 [unnamed-chunk-28]
+54/58                   
+55/58 [unnamed-chunk-29]
+56/58                   
+57/58 [unnamed-chunk-30]
+58/58                   
 output file: 00_DataCollection.knit.md
 
-/cvmfs/soft.computecanada.ca/gentoo/2023/x86-64-v3/usr/bin/pandoc +RTS -K512m -RTS 00_DataCollection.knit.md --to html4 --from markdown+autolink_bare_uris+tex_math_single_backslash --output 00_DataCollection.html --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/pagebreak.lua --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/latex-div.lua --self-contained --variable bs3=TRUE --section-divs --template /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmd/h/default.html --no-highlight --variable highlightjs=1 --variable theme=bootstrap --mathjax --variable 'mathjax-url=https://mathjax.rstudio.com/latest/MathJax.js?config=TeX-AMS-MML_HTMLorMML' --include-in-header /tmp/RtmpYfOk8y/rmarkdown-str3ee44654b829a.html 
+/cvmfs/soft.computecanada.ca/gentoo/2023/x86-64-v3/usr/bin/pandoc +RTS -K512m -RTS 00_DataCollection.knit.md --to html4 --from markdown+autolink_bare_uris+tex_math_single_backslash --output 00_DataCollection.html --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/pagebreak.lua --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/latex-div.lua --self-contained --variable bs3=TRUE --section-divs --template /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmd/h/default.html --no-highlight --variable highlightjs=1 --variable theme=bootstrap --mathjax --variable 'mathjax-url=https://mathjax.rstudio.com/latest/MathJax.js?config=TeX-AMS-MML_HTMLorMML' --include-in-header /tmp/RtmpwdOhnG/rmarkdown-str9e0041c388e66.html 
 
 Output created: 00_DataCollection.html

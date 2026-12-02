@@ -290,10 +290,32 @@ TE_cube = rast(TE_cube)
 # Check the raster before projecting
 print(TE_cube)
 
-# reproject TE_cube
+## reproject TE_cube
+# Identify categorical TERN layers
+categorical_TE_layers = c(
+  "Soil_ASC",
+  "Soil_Atlas",
+  "Soil_GenericSoilGroups",
+  "Veg_landuse_18class"
+)
+
+# Identify categorical layers by name
+categorical_TE = sub(
+  "^TE_",
+  "",
+  names(TE_cube)
+) %in% categorical_TE_layers
+
+# Confirm all expected categorical layers were identified
+stopifnot(
+  all(categorical_TE_layers %in% sub("^TE_", "", names(TE_cube)))
+)
+
+# Reproject TERN cube using appropriate resampling methods
 TE_cube = align_raster(
   x = TE_cube,
   template = rast_template,
+  categorical = categorical_TE,
   filename = "../processed_data/TE_cube_projection.tif"
 )
 ```

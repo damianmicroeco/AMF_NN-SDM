@@ -508,7 +508,7 @@ print(rast_template)</code></pre>
 ## resolution  : 852.4373, 852.4373  (x, y)
 ## extent      : -2246138, 2471251, -4965042, -1045535  (xmin, xmax, ymin, ymax)
 ## coord. ref. : GDA94 / Australian Albers (EPSG:3577)
-## source      : spat_3ee444241e613_257604_o8up7yuDdJ6XHBX.tif
+## source      : spat_9e0043b7ebcae_647172_o8up7yuDdJ6XHBX.tif
 ## name        :       MAT
 ## min value   :   3.86788
 ## max value   : 29.402739</code></pre>
@@ -721,9 +721,9 @@ print(TE_cube)</code></pre>
 ## resolution  : 0.0008333333, 0.0008333333  (x, y)
 ## extent      : 112.9996, 153.9996, -43.99958, -10.00042  (xmin, xmax, ymin, ymax)
 ## coord. ref. : lon/lat WGS 84 (EPSG:4326)
-## sources     : spat_3ee441ddd18ce_257604_zxzxx9jyyx6UnnI.tif
-##               spat_3ee4461135efc_257604_80Q6udnsxVen2Mq.tif
-##               spat_3ee44747750ab_257604_DvggOkjkTOQeAAI.tif
+## sources     : spat_9e0047bee8e33_647172_zxzxx9jyyx6UnnI.tif
+##               spat_9e0041a2f896d_647172_80Q6udnsxVen2Mq.tif
+##               spat_9e00416fafb6f_647172_DvggOkjkTOQeAAI.tif
 ##               ... and 12 more sources
 ## color table : 15
 ## varnames    : Clim_EAAS
@@ -735,10 +735,32 @@ print(TE_cube)</code></pre>
 ## names       :   Clim_EAAS, Clim_rh09ann, Clim_varan, Soil_ASC, Soil_Atlas, Soil_~roups, ...
 ## min values  :  136.041916,           32,   0.306797,        0,          2,          11, ...
 ## max values  : 1654.581909,           90,         12,       14,       3048,         101, ...</code></pre>
-<pre class="r"><code># reproject TE_cube
+<pre class="r"><code>## reproject TE_cube
+# Identify categorical TERN layers
+categorical_TE_layers = c(
+  &quot;Soil_ASC&quot;,
+  &quot;Soil_Atlas&quot;,
+  &quot;Soil_GenericSoilGroups&quot;,
+  &quot;Veg_landuse_18class&quot;
+)
+
+# Identify categorical layers by name
+categorical_TE = sub(
+  &quot;^TE_&quot;,
+  &quot;&quot;,
+  names(TE_cube)
+) %in% categorical_TE_layers
+
+# Confirm all expected categorical layers were identified
+stopifnot(
+  all(categorical_TE_layers %in% sub(&quot;^TE_&quot;, &quot;&quot;, names(TE_cube)))
+)
+
+# Reproject TERN cube using appropriate resampling methods
 TE_cube = align_raster(
   x = TE_cube,
   template = rast_template,
+  categorical = categorical_TE,
   filename = &quot;../processed_data/TE_cube_projection.tif&quot;
 )</code></pre>
 <pre><code>## Aligning layer 1 of 15 : Clim_EAAS - method: bilinear 
@@ -746,16 +768,16 @@ TE_cube = align_raster(
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 3 of 15 : Clim_varan - method: bilinear 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 4 of 15 : Soil_ASC - method: near 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 5 of 15 : Soil_Atlas - method: near 
-## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 6 of 15 : Soil_GenericSoilGroups - method: bilinear 
+## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 6 of 15 : Soil_GenericSoilGroups - method: near 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 7 of 15 : Veg_AVHRR_FPAR_Mean - method: bilinear 
-## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 8 of 15 : Veg_landuse_18class - method: bilinear 
-## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 9 of 15 : Veg_Modis_FractCover_Mean_PV - method: near 
-## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 10 of 15 : Veg_mvs31e_aus1 - method: near 
+## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 8 of 15 : Veg_landuse_18class - method: near 
+## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 9 of 15 : Veg_Modis_FractCover_Mean_PV - method: bilinear 
+## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 10 of 15 : Veg_mvs31e_aus1 - method: bilinear 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 11 of 15 : Veg_NDVI_mean_Q1 - method: bilinear 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 12 of 15 : Veg_NDVI_mean_Q2 - method: bilinear 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 13 of 15 : Veg_NDVI_mean_Q3 - method: bilinear 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 14 of 15 : Veg_NDVI_mean_Q4 - method: bilinear 
-## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 15 of 15 : Veg_Persistant_green_Veg - method: near 
+## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          Aligning layer 15 of 15 : Veg_Persistant_green_Veg - method: bilinear 
 ## |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          |---------|---------|---------|---------|=========================================                                          </code></pre>
 </div>
 <div id="building-single-data-cube-for-analyses" class="section level2">
@@ -1661,8 +1683,8 @@ rm(
 
 gc()</code></pre>
 <pre><code>##            used  (Mb) gc trigger  (Mb) max used  (Mb)
-## Ncells  2414317 129.0    5439312 290.5  5439312 290.5
-## Vcells 31692126 241.8   59013993 450.3 58977038 450.0</code></pre>
+## Ncells  2414067 129.0    5439717 290.6  5439717 290.6
+## Vcells 31693381 241.9   59020676 450.3 58978332 450.0</code></pre>
 <pre class="r"><code>## Repeat for soil age polygons
 SA_attributes = values(SA_age)
 
@@ -1894,8 +1916,8 @@ rm(
 ## NV_WA_3577, : object &#39;IU_attributes&#39; not found</code></pre>
 <pre class="r"><code>gc()</code></pre>
 <pre><code>##            used  (Mb) gc trigger  (Mb) max used  (Mb)
-## Ncells  2426319 129.6    5439312 290.5  5439312 290.5
-## Vcells 31760471 242.4   59013993 450.3 58977038 450.0</code></pre>
+## Ncells  2426617 129.6    5439717 290.6  5439717 290.6
+## Vcells 31761860 242.4   59020676 450.3 58978332 450.0</code></pre>
 <pre class="r"><code>### NVIS conversion
 ## NVIS rasterization: all Australian state/territory layers
 
@@ -2347,8 +2369,429 @@ rm(
 
 gc()</code></pre>
 <pre><code>##            used  (Mb) gc trigger   (Mb)  max used   (Mb)
-## Ncells  2441632 130.4    5439312  290.5   5439312  290.5
-## Vcells 31771155 242.4  309923121 2364.6 386682066 2950.2</code></pre>
+## Ncells  2441927 130.5    5439717  290.6   5439717  290.6
+## Vcells 31772544 242.5  309924455 2364.6 386683455 2950.2</code></pre>
+</div>
+<div id="starting-up-again-after-nvis-projections" class="section level1">
+<h1>Starting up again after NVIS projections</h1>
+<p>Reload libraries and temp folders for terra. ## Libraries</p>
+<pre class="r"><code>library(terra)
+library(sf)
+library(tidyterra)</code></pre>
+<div id="projection-paths-1" class="section level2">
+<h2>Projection Paths</h2>
+<pre class="r"><code>#Rorqual does not have internet access on the node I need, so I saved the tif grid for conversion to CRS 3577
+local_grid = file.path(&quot;/home/herna499/links/projects/def-jstinchc/herna499/proj_data&quot;)
+
+Sys.setenv(PROJ_DATA = local_grid)
+Sys.setenv(PROJ_LIB  = local_grid)
+Sys.setenv(PROJ_NETWORK = &quot;OFF&quot;)
+Sys.setenv(GDAL_HTTP_MAX_RETRY = &quot;0&quot;)
+
+message(&quot;PROJ Search Paths: &quot;, paste(sf_proj_search_paths(), collapse = &quot;, &quot;))</code></pre>
+<pre><code>## PROJ Search Paths: /home/herna499/.local/share/proj, /home/herna499/links/projects/def-jstinchc/herna499/proj_data</code></pre>
+<pre class="r"><code>sf_proj_network(enable = FALSE)</code></pre>
+<pre><code>## character(0)</code></pre>
+</div>
+<div id="terra-options-1" class="section level2">
+<h2>terra options</h2>
+<pre class="r"><code># potential work around for R crashing. It shouldn&#39;t be a memory issue, but just in case, let&#39;s let terra use a temp directory and override the default terra limits by using BIGTIFF=YES.
+
+# Set temporary directory
+terra_tmp = &quot;../processed_data/terra_temp&quot;
+
+dir.create(
+  terra_tmp,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+terraOptions(
+  tempdir = terra_tmp,
+  memfrac = 0.5,
+  progress = 1
+)</code></pre>
+</div>
+<div id="load-intermediate-raster-cubes" class="section level2">
+<h2>Load intermediate raster cubes</h2>
+<pre class="r"><code>environmental_cube = rast(
+  &quot;../processed_data/environmental_cube_intermediate.tif&quot;
+)
+
+IB_cube = rast(
+  &quot;../processed_data/rasters/IB_cube.tif&quot;
+)
+
+IU_cube = rast(
+  &quot;../processed_data/rasters/IU_cube.tif&quot;
+)
+
+SA_cube = rast(
+  &quot;../processed_data/rasters/SA_cube.tif&quot;
+)
+
+NV_cube = rast(
+  &quot;../processed_data/rasters/NV_cube.tif&quot;
+)
+
+
+## Inspect dimensions and layer counts
+
+lapply(
+  list(
+    environmental = environmental_cube,
+    IBRA = IB_cube,
+    IUCN = IU_cube,
+    soil_age = SA_cube,
+    NVIS = NV_cube
+  ),
+  function(x) {
+    list(
+      dimensions = dim(x),
+      layers = nlyr(x),
+      names = names(x),
+      resolution = res(x),
+      extent = ext(x),
+      CRS = crs(x)
+    )
+  }
+)</code></pre>
+<pre><code>## $environmental
+## $environmental$dimensions
+## [1] 4598 5534   23
+## 
+## $environmental$layers
+## [1] 23
+## 
+## $environmental$names
+##  [1] &quot;AA_MAT&quot;                          &quot;AA_MAP&quot;                         
+##  [3] &quot;AA_elevation&quot;                    &quot;AA_avail_P&quot;                     
+##  [5] &quot;AA_pH_cacl&quot;                      &quot;AA_total_N&quot;                     
+##  [7] &quot;AA_totalP&quot;                       &quot;FOR_TEN&quot;                        
+##  [9] &quot;TE_Clim_EAAS&quot;                    &quot;TE_Clim_rh09ann&quot;                
+## [11] &quot;TE_Clim_varan&quot;                   &quot;TE_Soil_ASC&quot;                    
+## [13] &quot;TE_Soil_Atlas&quot;                   &quot;TE_Soil_GenericSoilGroups&quot;      
+## [15] &quot;TE_Veg_AVHRR_FPAR_Mean&quot;          &quot;TE_Veg_landuse_18class&quot;         
+## [17] &quot;TE_Veg_Modis_FractCover_Mean_PV&quot; &quot;TE_Veg_mvs31e_aus1&quot;             
+## [19] &quot;TE_Veg_NDVI_mean_Q1&quot;             &quot;TE_Veg_NDVI_mean_Q2&quot;            
+## [21] &quot;TE_Veg_NDVI_mean_Q3&quot;             &quot;TE_Veg_NDVI_mean_Q4&quot;            
+## [23] &quot;TE_Veg_Persistant_green_Veg&quot;    
+## 
+## $environmental$resolution
+## [1] 852.4373 852.4373
+## 
+## $environmental$extent
+## SpatExtent : -2246137.5230032792, 2471250.653157888, -4965042.0828553373, -1045535.2462111295 (xmin, xmax, ymin, ymax)
+## 
+## $environmental$CRS
+## [1] &quot;PROJCRS[\&quot;GDA94 / Australian Albers\&quot;,\n    BASEGEOGCRS[\&quot;GDA94\&quot;,\n        DATUM[\&quot;Geocentric Datum of Australia 1994\&quot;,\n            ELLIPSOID[\&quot;GRS 1980\&quot;,6378137,298.257222101,\n                LENGTHUNIT[\&quot;metre\&quot;,1]]],\n        PRIMEM[\&quot;Greenwich\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433]],\n        ID[\&quot;EPSG\&quot;,4283]],\n    CONVERSION[\&quot;Australian Albers\&quot;,\n        METHOD[\&quot;Albers Equal Area\&quot;,\n            ID[\&quot;EPSG\&quot;,9822]],\n        PARAMETER[\&quot;Latitude of false origin\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8821]],\n        PARAMETER[\&quot;Longitude of false origin\&quot;,132,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8822]],\n        PARAMETER[\&quot;Latitude of 1st standard parallel\&quot;,-18,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8823]],\n        PARAMETER[\&quot;Latitude of 2nd standard parallel\&quot;,-36,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8824]],\n        PARAMETER[\&quot;Easting at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8826]],\n        PARAMETER[\&quot;Northing at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8827]]],\n    CS[Cartesian,2],\n        AXIS[\&quot;(E)\&quot;,east,\n            ORDER[1],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n        AXIS[\&quot;(N)\&quot;,north,\n            ORDER[2],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n    USAGE[\n        SCOPE[\&quot;Statistical analysis.\&quot;],\n        AREA[\&quot;Australia - Australian Capital Territory; New South Wales; Northern Territory; Queensland; South Australia; Tasmania; Western Australia; Victoria.\&quot;],\n        BBOX[-43.7,112.85,-9.86,153.69]],\n    ID[\&quot;EPSG\&quot;,3577]]&quot;
+## 
+## 
+## $IBRA
+## $IBRA$dimensions
+## [1] 4598 5534    2
+## 
+## $IBRA$layers
+## [1] 2
+## 
+## $IBRA$names
+## [1] &quot;IB_IBRA_ID&quot;  &quot;IB_HECTARES&quot;
+## 
+## $IBRA$resolution
+## [1] 852.4373 852.4373
+## 
+## $IBRA$extent
+## SpatExtent : -2246137.5230032792, 2471250.653157888, -4965042.0828553373, -1045535.2462111295 (xmin, xmax, ymin, ymax)
+## 
+## $IBRA$CRS
+## [1] &quot;PROJCRS[\&quot;GDA94 / Australian Albers\&quot;,\n    BASEGEOGCRS[\&quot;GDA94\&quot;,\n        DATUM[\&quot;Geocentric Datum of Australia 1994\&quot;,\n            ELLIPSOID[\&quot;GRS 1980\&quot;,6378137,298.257222101,\n                LENGTHUNIT[\&quot;metre\&quot;,1]]],\n        PRIMEM[\&quot;Greenwich\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433]],\n        ID[\&quot;EPSG\&quot;,4283]],\n    CONVERSION[\&quot;Australian Albers\&quot;,\n        METHOD[\&quot;Albers Equal Area\&quot;,\n            ID[\&quot;EPSG\&quot;,9822]],\n        PARAMETER[\&quot;Latitude of false origin\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8821]],\n        PARAMETER[\&quot;Longitude of false origin\&quot;,132,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8822]],\n        PARAMETER[\&quot;Latitude of 1st standard parallel\&quot;,-18,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8823]],\n        PARAMETER[\&quot;Latitude of 2nd standard parallel\&quot;,-36,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8824]],\n        PARAMETER[\&quot;Easting at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8826]],\n        PARAMETER[\&quot;Northing at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8827]]],\n    CS[Cartesian,2],\n        AXIS[\&quot;(E)\&quot;,east,\n            ORDER[1],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n        AXIS[\&quot;(N)\&quot;,north,\n            ORDER[2],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n    USAGE[\n        SCOPE[\&quot;Statistical analysis.\&quot;],\n        AREA[\&quot;Australia - Australian Capital Territory; New South Wales; Northern Territory; Queensland; South Australia; Tasmania; Western Australia; Victoria.\&quot;],\n        BBOX[-43.7,112.85,-9.86,153.69]],\n    ID[\&quot;EPSG\&quot;,3577]]&quot;
+## 
+## 
+## $IUCN
+## $IUCN$dimensions
+## [1] 4598 5534   29
+## 
+## $IUCN$layers
+## [1] 29
+## 
+## $IUCN$names
+##  [1] &quot;IU_OBJECTID&quot;      &quot;IU_GAZ_AREA&quot;      &quot;IU_GIS_AREA&quot;      &quot;IU_LONGITUDE&quot;    
+##  [5] &quot;IU_LATITUDE&quot;      &quot;IU_Shape__Are&quot;    &quot;IU_Shape__Len&quot;    &quot;IU_ID_PA_ID&quot;     
+##  [9] &quot;IU_ID_PA_PID&quot;     &quot;IU_ID_NAME&quot;       &quot;IU_ID_TYPE&quot;       &quot;IU_ID_TYPE_ABBR&quot; 
+## [13] &quot;IU_ID_IUCN&quot;       &quot;IU_ID_NRS_PA&quot;     &quot;IU_ID_NRS_MPA&quot;    &quot;IU_ID_GAZ_DATE&quot;  
+## [17] &quot;IU_ID_LATEST_GAZ&quot; &quot;IU_ID_STATE&quot;      &quot;IU_ID_AUTHORITY&quot;  &quot;IU_ID_DATASOURCE&quot;
+## [21] &quot;IU_ID_GOVERNANCE&quot; &quot;IU_ID_COMMENTS&quot;   &quot;IU_ID_ENVIRON&quot;    &quot;IU_ID_OVERLAP&quot;   
+## [25] &quot;IU_ID_MGT_PLAN&quot;   &quot;IU_ID_RES_NUMBER&quot; &quot;IU_ID_ZONE_TYPE&quot;  &quot;IU_ID_EPBC&quot;      
+## [29] &quot;IU_ID_PA_SYSTEM&quot; 
+## 
+## $IUCN$resolution
+## [1] 852.4373 852.4373
+## 
+## $IUCN$extent
+## SpatExtent : -2246137.5230032792, 2471250.653157888, -4965042.0828553373, -1045535.2462111295 (xmin, xmax, ymin, ymax)
+## 
+## $IUCN$CRS
+## [1] &quot;PROJCRS[\&quot;GDA94 / Australian Albers\&quot;,\n    BASEGEOGCRS[\&quot;GDA94\&quot;,\n        DATUM[\&quot;Geocentric Datum of Australia 1994\&quot;,\n            ELLIPSOID[\&quot;GRS 1980\&quot;,6378137,298.257222101,\n                LENGTHUNIT[\&quot;metre\&quot;,1]]],\n        PRIMEM[\&quot;Greenwich\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433]],\n        ID[\&quot;EPSG\&quot;,4283]],\n    CONVERSION[\&quot;Australian Albers\&quot;,\n        METHOD[\&quot;Albers Equal Area\&quot;,\n            ID[\&quot;EPSG\&quot;,9822]],\n        PARAMETER[\&quot;Latitude of false origin\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8821]],\n        PARAMETER[\&quot;Longitude of false origin\&quot;,132,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8822]],\n        PARAMETER[\&quot;Latitude of 1st standard parallel\&quot;,-18,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8823]],\n        PARAMETER[\&quot;Latitude of 2nd standard parallel\&quot;,-36,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8824]],\n        PARAMETER[\&quot;Easting at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8826]],\n        PARAMETER[\&quot;Northing at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8827]]],\n    CS[Cartesian,2],\n        AXIS[\&quot;(E)\&quot;,east,\n            ORDER[1],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n        AXIS[\&quot;(N)\&quot;,north,\n            ORDER[2],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n    USAGE[\n        SCOPE[\&quot;Statistical analysis.\&quot;],\n        AREA[\&quot;Australia - Australian Capital Territory; New South Wales; Northern Territory; Queensland; South Australia; Tasmania; Western Australia; Victoria.\&quot;],\n        BBOX[-43.7,112.85,-9.86,153.69]],\n    ID[\&quot;EPSG\&quot;,3577]]&quot;
+## 
+## 
+## $soil_age
+## $soil_age$dimensions
+## [1] 4598 5534   28
+## 
+## $soil_age$layers
+## [1] 28
+## 
+## $soil_age$names
+##  [1] &quot;SA_objectid&quot;      &quot;SA_stratno&quot;       &quot;SA_resscale&quot;      &quot;SA_plotrank&quot;     
+##  [5] &quot;SA_st_areasha&quot;    &quot;SA_st_perimet&quot;    &quot;SA_ID_mapsymbol&quot;  &quot;SA_ID_plotsymbol&quot;
+##  [9] &quot;SA_ID_name&quot;       &quot;SA_ID_descr&quot;      &quot;SA_ID_typename&quot;   &quot;SA_ID_type_uri&quot;  
+## [13] &quot;SA_ID_geolhist&quot;   &quot;SA_ID_repage_uri&quot; &quot;SA_ID_yngage_uri&quot; &quot;SA_ID_oldage_uri&quot;
+## [17] &quot;SA_ID_lithology&quot;  &quot;SA_ID_replith_ur&quot; &quot;SA_ID_morphology&quot; &quot;SA_ID_obsmethod&quot; 
+## [21] &quot;SA_ID_confidence&quot; &quot;SA_ID_source&quot;     &quot;SA_ID_metadata&quot;   &quot;SA_ID_frame&quot;     
+## [25] &quot;SA_ID_featureid&quot;  &quot;SA_ID_geolunitid&quot; &quot;SA_captdate_days&quot; &quot;SA_moddate_days&quot; 
+## 
+## $soil_age$resolution
+## [1] 852.4373 852.4373
+## 
+## $soil_age$extent
+## SpatExtent : -2246137.5230032792, 2471250.653157888, -4965042.0828553373, -1045535.2462111295 (xmin, xmax, ymin, ymax)
+## 
+## $soil_age$CRS
+## [1] &quot;PROJCRS[\&quot;GDA94 / Australian Albers\&quot;,\n    BASEGEOGCRS[\&quot;GDA94\&quot;,\n        DATUM[\&quot;Geocentric Datum of Australia 1994\&quot;,\n            ELLIPSOID[\&quot;GRS 1980\&quot;,6378137,298.257222101,\n                LENGTHUNIT[\&quot;metre\&quot;,1]]],\n        PRIMEM[\&quot;Greenwich\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433]],\n        ID[\&quot;EPSG\&quot;,4283]],\n    CONVERSION[\&quot;Australian Albers\&quot;,\n        METHOD[\&quot;Albers Equal Area\&quot;,\n            ID[\&quot;EPSG\&quot;,9822]],\n        PARAMETER[\&quot;Latitude of false origin\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8821]],\n        PARAMETER[\&quot;Longitude of false origin\&quot;,132,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8822]],\n        PARAMETER[\&quot;Latitude of 1st standard parallel\&quot;,-18,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8823]],\n        PARAMETER[\&quot;Latitude of 2nd standard parallel\&quot;,-36,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8824]],\n        PARAMETER[\&quot;Easting at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8826]],\n        PARAMETER[\&quot;Northing at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8827]]],\n    CS[Cartesian,2],\n        AXIS[\&quot;(E)\&quot;,east,\n            ORDER[1],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n        AXIS[\&quot;(N)\&quot;,north,\n            ORDER[2],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n    USAGE[\n        SCOPE[\&quot;Statistical analysis.\&quot;],\n        AREA[\&quot;Australia - Australian Capital Territory; New South Wales; Northern Territory; Queensland; South Australia; Tasmania; Western Australia; Victoria.\&quot;],\n        BBOX[-43.7,112.85,-9.86,153.69]],\n    ID[\&quot;EPSG\&quot;,3577]]&quot;
+## 
+## 
+## $NVIS
+## $NVIS$dimensions
+## [1] 4598 5534  144
+## 
+## $NVIS$layers
+## [1] 144
+## 
+## $NVIS$names
+##   [1] &quot;TAS_1&quot;  &quot;TAS_2&quot;  &quot;TAS_3&quot;  &quot;TAS_4&quot;  &quot;TAS_5&quot;  &quot;TAS_6&quot;  &quot;TAS_7&quot;  &quot;TAS_8&quot; 
+##   [9] &quot;TAS_9&quot;  &quot;TAS_10&quot; &quot;TAS_11&quot; &quot;TAS_12&quot; &quot;TAS_13&quot; &quot;TAS_14&quot; &quot;TAS_15&quot; &quot;TAS_16&quot;
+##  [17] &quot;TAS_17&quot; &quot;TAS_18&quot; &quot;ACT_1&quot;  &quot;ACT_2&quot;  &quot;ACT_3&quot;  &quot;ACT_4&quot;  &quot;ACT_5&quot;  &quot;ACT_6&quot; 
+##  [25] &quot;ACT_7&quot;  &quot;ACT_8&quot;  &quot;ACT_9&quot;  &quot;ACT_10&quot; &quot;ACT_11&quot; &quot;ACT_12&quot; &quot;ACT_13&quot; &quot;ACT_14&quot;
+##  [33] &quot;ACT_15&quot; &quot;ACT_16&quot; &quot;ACT_17&quot; &quot;ACT_18&quot; &quot;NSW_1&quot;  &quot;NSW_2&quot;  &quot;NSW_3&quot;  &quot;NSW_4&quot; 
+##  [41] &quot;NSW_5&quot;  &quot;NSW_6&quot;  &quot;NSW_7&quot;  &quot;NSW_8&quot;  &quot;NSW_9&quot;  &quot;NSW_10&quot; &quot;NSW_11&quot; &quot;NSW_12&quot;
+##  [49] &quot;NSW_13&quot; &quot;NSW_14&quot; &quot;NSW_15&quot; &quot;NSW_16&quot; &quot;NSW_17&quot; &quot;NSW_18&quot; &quot;NT_1&quot;   &quot;NT_2&quot;  
+##  [57] &quot;NT_3&quot;   &quot;NT_4&quot;   &quot;NT_5&quot;   &quot;NT_6&quot;   &quot;NT_7&quot;   &quot;NT_8&quot;   &quot;NT_9&quot;   &quot;NT_10&quot; 
+##  [65] &quot;NT_11&quot;  &quot;NT_12&quot;  &quot;NT_13&quot;  &quot;NT_14&quot;  &quot;NT_15&quot;  &quot;NT_16&quot;  &quot;NT_17&quot;  &quot;NT_18&quot; 
+##  [73] &quot;QLD_1&quot;  &quot;QLD_2&quot;  &quot;QLD_3&quot;  &quot;QLD_4&quot;  &quot;QLD_5&quot;  &quot;QLD_6&quot;  &quot;QLD_7&quot;  &quot;QLD_8&quot; 
+##  [81] &quot;QLD_9&quot;  &quot;QLD_10&quot; &quot;QLD_11&quot; &quot;QLD_12&quot; &quot;QLD_13&quot; &quot;QLD_14&quot; &quot;QLD_15&quot; &quot;QLD_16&quot;
+##  [89] &quot;QLD_17&quot; &quot;QLD_18&quot; &quot;SA_1&quot;   &quot;SA_2&quot;   &quot;SA_3&quot;   &quot;SA_4&quot;   &quot;SA_5&quot;   &quot;SA_6&quot;  
+##  [97] &quot;SA_7&quot;   &quot;SA_8&quot;   &quot;SA_9&quot;   &quot;SA_10&quot;  &quot;SA_11&quot;  &quot;SA_12&quot;  &quot;SA_13&quot;  &quot;SA_14&quot; 
+## [105] &quot;SA_15&quot;  &quot;SA_16&quot;  &quot;SA_17&quot;  &quot;SA_18&quot;  &quot;WA_1&quot;   &quot;WA_2&quot;   &quot;WA_3&quot;   &quot;WA_4&quot;  
+## [113] &quot;WA_5&quot;   &quot;WA_6&quot;   &quot;WA_7&quot;   &quot;WA_8&quot;   &quot;WA_9&quot;   &quot;WA_10&quot;  &quot;WA_11&quot;  &quot;WA_12&quot; 
+## [121] &quot;WA_13&quot;  &quot;WA_14&quot;  &quot;WA_15&quot;  &quot;WA_16&quot;  &quot;WA_17&quot;  &quot;WA_18&quot;  &quot;VIC_1&quot;  &quot;VIC_2&quot; 
+## [129] &quot;VIC_3&quot;  &quot;VIC_4&quot;  &quot;VIC_5&quot;  &quot;VIC_6&quot;  &quot;VIC_7&quot;  &quot;VIC_8&quot;  &quot;VIC_9&quot;  &quot;VIC_10&quot;
+## [137] &quot;VIC_11&quot; &quot;VIC_12&quot; &quot;VIC_13&quot; &quot;VIC_14&quot; &quot;VIC_15&quot; &quot;VIC_16&quot; &quot;VIC_17&quot; &quot;VIC_18&quot;
+## 
+## $NVIS$resolution
+## [1] 852.4373 852.4373
+## 
+## $NVIS$extent
+## SpatExtent : -2246137.5230032792, 2471250.653157888, -4965042.0828553373, -1045535.2462111295 (xmin, xmax, ymin, ymax)
+## 
+## $NVIS$CRS
+## [1] &quot;PROJCRS[\&quot;GDA94 / Australian Albers\&quot;,\n    BASEGEOGCRS[\&quot;GDA94\&quot;,\n        DATUM[\&quot;Geocentric Datum of Australia 1994\&quot;,\n            ELLIPSOID[\&quot;GRS 1980\&quot;,6378137,298.257222101,\n                LENGTHUNIT[\&quot;metre\&quot;,1]]],\n        PRIMEM[\&quot;Greenwich\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433]],\n        ID[\&quot;EPSG\&quot;,4283]],\n    CONVERSION[\&quot;Australian Albers\&quot;,\n        METHOD[\&quot;Albers Equal Area\&quot;,\n            ID[\&quot;EPSG\&quot;,9822]],\n        PARAMETER[\&quot;Latitude of false origin\&quot;,0,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8821]],\n        PARAMETER[\&quot;Longitude of false origin\&quot;,132,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8822]],\n        PARAMETER[\&quot;Latitude of 1st standard parallel\&quot;,-18,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8823]],\n        PARAMETER[\&quot;Latitude of 2nd standard parallel\&quot;,-36,\n            ANGLEUNIT[\&quot;degree\&quot;,0.0174532925199433],\n            ID[\&quot;EPSG\&quot;,8824]],\n        PARAMETER[\&quot;Easting at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8826]],\n        PARAMETER[\&quot;Northing at false origin\&quot;,0,\n            LENGTHUNIT[\&quot;metre\&quot;,1],\n            ID[\&quot;EPSG\&quot;,8827]]],\n    CS[Cartesian,2],\n        AXIS[\&quot;(E)\&quot;,east,\n            ORDER[1],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n        AXIS[\&quot;(N)\&quot;,north,\n            ORDER[2],\n            LENGTHUNIT[\&quot;metre\&quot;,1]],\n    USAGE[\n        SCOPE[\&quot;Statistical analysis.\&quot;],\n        AREA[\&quot;Australia - Australian Capital Territory; New South Wales; Northern Territory; Queensland; South Australia; Tasmania; Western Australia; Victoria.\&quot;],\n        BBOX[-43.7,112.85,-9.86,153.69]],\n    ID[\&quot;EPSG\&quot;,3577]]&quot;</code></pre>
+</div>
+<div id="verify-alignment-of-geometries" class="section level2">
+<h2>Verify alignment of geometries</h2>
+<pre class="r"><code>geometry_check = c(
+  IBRA = compareGeom(
+    environmental_cube, IB_cube,
+    stopOnError = FALSE
+  ),
+  IUCN = compareGeom(
+    environmental_cube, IU_cube,
+    stopOnError = FALSE
+  ),
+  soil_age = compareGeom(
+    environmental_cube, SA_cube,
+    stopOnError = FALSE
+  ),
+  NVIS = compareGeom(
+    environmental_cube, NV_cube,
+    stopOnError = FALSE
+  )
+)
+
+print(geometry_check)</code></pre>
+<pre><code>##     IBRA     IUCN soil_age     NVIS 
+##     TRUE     TRUE     TRUE     TRUE</code></pre>
+</div>
+<div id="stack-cubes" class="section level2">
+<h2>Stack cubes</h2>
+<pre class="r"><code>AMF_cube = c(
+  environmental_cube,
+  IB_cube,
+  IU_cube,
+  SA_cube,
+  NV_cube
+)
+
+# Check the combined cube
+AMF_cube</code></pre>
+<pre><code>## class       : SpatRaster
+## size        : 4598, 5534, 226  (nrow, ncol, nlyr)
+## resolution  : 852.4373, 852.4373  (x, y)
+## extent      : -2246138, 2471251, -4965042, -1045535  (xmin, xmax, ymin, ymax)
+## coord. ref. : GDA94 / Australian Albers (EPSG:3577)
+## sources     : environmental_cube_intermediate.tif (23 layers)
+##               IB_cube.tif (2 layers)
+##               IU_cube.tif (29 layers)
+##               ... and 2 more sources
+## names       :    AA_MAT,      AA_MAP, AA_elevation, AA_avail_P, AA_pH_cacl, AA_total_N, ...
+## min values  :   3.86788,   79.542099,   -33.205822,   1.191366,   3.700196,       0.02, ...
+## max values  : 29.402739, 6640.052246,  2521.636719,  203.84169,   8.057897,   0.597122, ...</code></pre>
+<pre class="r"><code># Verify layer count and names
+nlyr(AMF_cube)</code></pre>
+<pre><code>## [1] 226</code></pre>
+<pre class="r"><code>names(AMF_cube)</code></pre>
+<pre><code>##   [1] &quot;AA_MAT&quot;                          &quot;AA_MAP&quot;                         
+##   [3] &quot;AA_elevation&quot;                    &quot;AA_avail_P&quot;                     
+##   [5] &quot;AA_pH_cacl&quot;                      &quot;AA_total_N&quot;                     
+##   [7] &quot;AA_totalP&quot;                       &quot;FOR_TEN&quot;                        
+##   [9] &quot;TE_Clim_EAAS&quot;                    &quot;TE_Clim_rh09ann&quot;                
+##  [11] &quot;TE_Clim_varan&quot;                   &quot;TE_Soil_ASC&quot;                    
+##  [13] &quot;TE_Soil_Atlas&quot;                   &quot;TE_Soil_GenericSoilGroups&quot;      
+##  [15] &quot;TE_Veg_AVHRR_FPAR_Mean&quot;          &quot;TE_Veg_landuse_18class&quot;         
+##  [17] &quot;TE_Veg_Modis_FractCover_Mean_PV&quot; &quot;TE_Veg_mvs31e_aus1&quot;             
+##  [19] &quot;TE_Veg_NDVI_mean_Q1&quot;             &quot;TE_Veg_NDVI_mean_Q2&quot;            
+##  [21] &quot;TE_Veg_NDVI_mean_Q3&quot;             &quot;TE_Veg_NDVI_mean_Q4&quot;            
+##  [23] &quot;TE_Veg_Persistant_green_Veg&quot;     &quot;IB_IBRA_ID&quot;                     
+##  [25] &quot;IB_HECTARES&quot;                     &quot;IU_OBJECTID&quot;                    
+##  [27] &quot;IU_GAZ_AREA&quot;                     &quot;IU_GIS_AREA&quot;                    
+##  [29] &quot;IU_LONGITUDE&quot;                    &quot;IU_LATITUDE&quot;                    
+##  [31] &quot;IU_Shape__Are&quot;                   &quot;IU_Shape__Len&quot;                  
+##  [33] &quot;IU_ID_PA_ID&quot;                     &quot;IU_ID_PA_PID&quot;                   
+##  [35] &quot;IU_ID_NAME&quot;                      &quot;IU_ID_TYPE&quot;                     
+##  [37] &quot;IU_ID_TYPE_ABBR&quot;                 &quot;IU_ID_IUCN&quot;                     
+##  [39] &quot;IU_ID_NRS_PA&quot;                    &quot;IU_ID_NRS_MPA&quot;                  
+##  [41] &quot;IU_ID_GAZ_DATE&quot;                  &quot;IU_ID_LATEST_GAZ&quot;               
+##  [43] &quot;IU_ID_STATE&quot;                     &quot;IU_ID_AUTHORITY&quot;                
+##  [45] &quot;IU_ID_DATASOURCE&quot;                &quot;IU_ID_GOVERNANCE&quot;               
+##  [47] &quot;IU_ID_COMMENTS&quot;                  &quot;IU_ID_ENVIRON&quot;                  
+##  [49] &quot;IU_ID_OVERLAP&quot;                   &quot;IU_ID_MGT_PLAN&quot;                 
+##  [51] &quot;IU_ID_RES_NUMBER&quot;                &quot;IU_ID_ZONE_TYPE&quot;                
+##  [53] &quot;IU_ID_EPBC&quot;                      &quot;IU_ID_PA_SYSTEM&quot;                
+##  [55] &quot;SA_objectid&quot;                     &quot;SA_stratno&quot;                     
+##  [57] &quot;SA_resscale&quot;                     &quot;SA_plotrank&quot;                    
+##  [59] &quot;SA_st_areasha&quot;                   &quot;SA_st_perimet&quot;                  
+##  [61] &quot;SA_ID_mapsymbol&quot;                 &quot;SA_ID_plotsymbol&quot;               
+##  [63] &quot;SA_ID_name&quot;                      &quot;SA_ID_descr&quot;                    
+##  [65] &quot;SA_ID_typename&quot;                  &quot;SA_ID_type_uri&quot;                 
+##  [67] &quot;SA_ID_geolhist&quot;                  &quot;SA_ID_repage_uri&quot;               
+##  [69] &quot;SA_ID_yngage_uri&quot;                &quot;SA_ID_oldage_uri&quot;               
+##  [71] &quot;SA_ID_lithology&quot;                 &quot;SA_ID_replith_ur&quot;               
+##  [73] &quot;SA_ID_morphology&quot;                &quot;SA_ID_obsmethod&quot;                
+##  [75] &quot;SA_ID_confidence&quot;                &quot;SA_ID_source&quot;                   
+##  [77] &quot;SA_ID_metadata&quot;                  &quot;SA_ID_frame&quot;                    
+##  [79] &quot;SA_ID_featureid&quot;                 &quot;SA_ID_geolunitid&quot;               
+##  [81] &quot;SA_captdate_days&quot;                &quot;SA_moddate_days&quot;                
+##  [83] &quot;TAS_1&quot;                           &quot;TAS_2&quot;                          
+##  [85] &quot;TAS_3&quot;                           &quot;TAS_4&quot;                          
+##  [87] &quot;TAS_5&quot;                           &quot;TAS_6&quot;                          
+##  [89] &quot;TAS_7&quot;                           &quot;TAS_8&quot;                          
+##  [91] &quot;TAS_9&quot;                           &quot;TAS_10&quot;                         
+##  [93] &quot;TAS_11&quot;                          &quot;TAS_12&quot;                         
+##  [95] &quot;TAS_13&quot;                          &quot;TAS_14&quot;                         
+##  [97] &quot;TAS_15&quot;                          &quot;TAS_16&quot;                         
+##  [99] &quot;TAS_17&quot;                          &quot;TAS_18&quot;                         
+## [101] &quot;ACT_1&quot;                           &quot;ACT_2&quot;                          
+## [103] &quot;ACT_3&quot;                           &quot;ACT_4&quot;                          
+## [105] &quot;ACT_5&quot;                           &quot;ACT_6&quot;                          
+## [107] &quot;ACT_7&quot;                           &quot;ACT_8&quot;                          
+## [109] &quot;ACT_9&quot;                           &quot;ACT_10&quot;                         
+## [111] &quot;ACT_11&quot;                          &quot;ACT_12&quot;                         
+## [113] &quot;ACT_13&quot;                          &quot;ACT_14&quot;                         
+## [115] &quot;ACT_15&quot;                          &quot;ACT_16&quot;                         
+## [117] &quot;ACT_17&quot;                          &quot;ACT_18&quot;                         
+## [119] &quot;NSW_1&quot;                           &quot;NSW_2&quot;                          
+## [121] &quot;NSW_3&quot;                           &quot;NSW_4&quot;                          
+## [123] &quot;NSW_5&quot;                           &quot;NSW_6&quot;                          
+## [125] &quot;NSW_7&quot;                           &quot;NSW_8&quot;                          
+## [127] &quot;NSW_9&quot;                           &quot;NSW_10&quot;                         
+## [129] &quot;NSW_11&quot;                          &quot;NSW_12&quot;                         
+## [131] &quot;NSW_13&quot;                          &quot;NSW_14&quot;                         
+## [133] &quot;NSW_15&quot;                          &quot;NSW_16&quot;                         
+## [135] &quot;NSW_17&quot;                          &quot;NSW_18&quot;                         
+## [137] &quot;NT_1&quot;                            &quot;NT_2&quot;                           
+## [139] &quot;NT_3&quot;                            &quot;NT_4&quot;                           
+## [141] &quot;NT_5&quot;                            &quot;NT_6&quot;                           
+## [143] &quot;NT_7&quot;                            &quot;NT_8&quot;                           
+## [145] &quot;NT_9&quot;                            &quot;NT_10&quot;                          
+## [147] &quot;NT_11&quot;                           &quot;NT_12&quot;                          
+## [149] &quot;NT_13&quot;                           &quot;NT_14&quot;                          
+## [151] &quot;NT_15&quot;                           &quot;NT_16&quot;                          
+## [153] &quot;NT_17&quot;                           &quot;NT_18&quot;                          
+## [155] &quot;QLD_1&quot;                           &quot;QLD_2&quot;                          
+## [157] &quot;QLD_3&quot;                           &quot;QLD_4&quot;                          
+## [159] &quot;QLD_5&quot;                           &quot;QLD_6&quot;                          
+## [161] &quot;QLD_7&quot;                           &quot;QLD_8&quot;                          
+## [163] &quot;QLD_9&quot;                           &quot;QLD_10&quot;                         
+## [165] &quot;QLD_11&quot;                          &quot;QLD_12&quot;                         
+## [167] &quot;QLD_13&quot;                          &quot;QLD_14&quot;                         
+## [169] &quot;QLD_15&quot;                          &quot;QLD_16&quot;                         
+## [171] &quot;QLD_17&quot;                          &quot;QLD_18&quot;                         
+## [173] &quot;SA_1&quot;                            &quot;SA_2&quot;                           
+## [175] &quot;SA_3&quot;                            &quot;SA_4&quot;                           
+## [177] &quot;SA_5&quot;                            &quot;SA_6&quot;                           
+## [179] &quot;SA_7&quot;                            &quot;SA_8&quot;                           
+## [181] &quot;SA_9&quot;                            &quot;SA_10&quot;                          
+## [183] &quot;SA_11&quot;                           &quot;SA_12&quot;                          
+## [185] &quot;SA_13&quot;                           &quot;SA_14&quot;                          
+## [187] &quot;SA_15&quot;                           &quot;SA_16&quot;                          
+## [189] &quot;SA_17&quot;                           &quot;SA_18&quot;                          
+## [191] &quot;WA_1&quot;                            &quot;WA_2&quot;                           
+## [193] &quot;WA_3&quot;                            &quot;WA_4&quot;                           
+## [195] &quot;WA_5&quot;                            &quot;WA_6&quot;                           
+## [197] &quot;WA_7&quot;                            &quot;WA_8&quot;                           
+## [199] &quot;WA_9&quot;                            &quot;WA_10&quot;                          
+## [201] &quot;WA_11&quot;                           &quot;WA_12&quot;                          
+## [203] &quot;WA_13&quot;                           &quot;WA_14&quot;                          
+## [205] &quot;WA_15&quot;                           &quot;WA_16&quot;                          
+## [207] &quot;WA_17&quot;                           &quot;WA_18&quot;                          
+## [209] &quot;VIC_1&quot;                           &quot;VIC_2&quot;                          
+## [211] &quot;VIC_3&quot;                           &quot;VIC_4&quot;                          
+## [213] &quot;VIC_5&quot;                           &quot;VIC_6&quot;                          
+## [215] &quot;VIC_7&quot;                           &quot;VIC_8&quot;                          
+## [217] &quot;VIC_9&quot;                           &quot;VIC_10&quot;                         
+## [219] &quot;VIC_11&quot;                          &quot;VIC_12&quot;                         
+## [221] &quot;VIC_13&quot;                          &quot;VIC_14&quot;                         
+## [223] &quot;VIC_15&quot;                          &quot;VIC_16&quot;                         
+## [225] &quot;VIC_17&quot;                          &quot;VIC_18&quot;</code></pre>
+<pre class="r"><code>writeRaster(
+  AMF_cube,
+  filename = &quot;../processed_data/complete_cube.tif&quot;,
+  overwrite = TRUE,
+  wopt = list(
+    gdal = c(
+      &quot;BIGTIFF=YES&quot;,
+      &quot;COMPRESS=LZW&quot;
+    )
+  )
+)</code></pre>
+<pre><code>## |---------|---------|---------|---------|=========================================                                          </code></pre>
+</div>
+<div id="confirming-cube-written-to-disk-is-correct" class="section level2">
+<h2>Confirming cube written to disk is correct</h2>
+<pre class="r"><code>complete_cube = rast(&quot;../processed_data/complete_cube.tif&quot;)
+
+complete_cube</code></pre>
+<pre><code>## class       : SpatRaster
+## size        : 4598, 5534, 226  (nrow, ncol, nlyr)
+## resolution  : 852.4373, 852.4373  (x, y)
+## extent      : -2246138, 2471251, -4965042, -1045535  (xmin, xmax, ymin, ymax)
+## coord. ref. : GDA94 / Australian Albers (EPSG:3577)
+## source      : complete_cube.tif
+## names       :    AA_MAT,      AA_MAP, AA_elevation, AA_avail_P, AA_pH_cacl, AA_total_N, ...
+## min values  :   3.86788,   79.542099,   -33.205822,   1.191366,   3.700196,       0.02, ...
+## max values  : 29.402739, 6640.052246,  2521.636719,  203.84169,   8.057897,   0.597122, ...</code></pre>
+<pre class="r"><code>nlyr(complete_cube)</code></pre>
+<pre><code>## [1] 226</code></pre>
+</div>
 </div>
 
 

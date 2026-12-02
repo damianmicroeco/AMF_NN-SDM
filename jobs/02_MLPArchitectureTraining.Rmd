@@ -1,0 +1,137 @@
+---
+title: "02_MLPArchitecture"
+output: html_document
+---
+
+## Preface
+
+In steps 00 and 01, we collected, combined, transformed, cleaned, imputed, diagnosed, and saved input data for an MLP and CNN. Samples are in the same order and in the same spatial fold structure in both datasets to make them a little more comparable. In these first sets of neural networks we are not incuding spatial distance to coastal/aquatic environments just yet and we are not including the soil atlas. The coastal/aquatic environment information might be picked up by the CNNs where 0s are present. The soil atlas is a very qualitative description of different groups and it's not clear when one group meaningfully ends and another begins. We may have to engineer a distance metric based on semantic meaning using NLP to make the soil atlas usable.
+
+Here we are building the MLP. The proposed workflow is:
+
+1. Load the prepared MLP fold datasets and preprocessing metadata.
+2. Define the multi-output MLP architecture.
+3. Configure the loss function, optimizer, and training controls.
+4. Train and validate across the five spatial folds.
+5. Generate out-of-fold predictions.
+6. Evaluate performance across taxa and folds.
+7. Save trained models, predictions, and evaluation results.
+
+The assumed working directory is the jobs folder.
+
+```{r}
+library(torch)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(pROC)
+library(PRROC)
+```
+## 1. Load and inspect MLP datasets
+
+```{r}
+# Load prepared MLP fold datasets
+mlp_fold_data = readRDS(
+  "../processed_data/MLP_fold_data.rds"
+)
+
+# Load MLP preprocessing metadata
+mlp_preprocessing = readRDS(
+  "../processed_data/MLP_preprocessing.rds"
+)
+
+# Load spatial fold assignments
+sample_folds = read.csv(
+  "../processed_data/spatial_folds.csv",
+  stringsAsFactors = FALSE
+)
+
+# Inspect loaded objects
+length(mlp_fold_data)
+names(mlp_preprocessing)
+dim(sample_folds)
+
+# Inspect fold dataset structure
+str(mlp_fold_data, max.level = 2)
+
+# Confirm sample counts
+for (fold in 1:5) {
+  cat(
+    "\nFold:", fold,
+    "\nTraining samples:", nrow(mlp_fold_data[[fold]]$X_train),
+    "\nValidation samples:", nrow(mlp_fold_data[[fold]]$X_val),
+    "\nInput features:", ncol(mlp_fold_data[[fold]]$X_train),
+    "\nOutput taxa:", ncol(mlp_fold_data[[fold]]$Y_train),
+    "\n"
+  )
+}
+```
+## Define MLP architecture
+
+Set-up computational environment.
+```{r}
+# Set random seeds for reproducibility
+set.seed(123)
+torch_manual_seed(123)
+
+# Select computational device
+device = if (cuda_is_available()) {
+  torch_device("cuda")
+} else {
+  torch_device("cpu")
+}
+
+# Report computational environment
+cat("Computational device:", device$type, "\n")
+cat("CUDA available:", cuda_is_available(), "\n")
+cat(
+  "Number of samples:",
+  sum(sapply(mlp_fold_data, function(x) nrow(x$X_val))),
+  "\n"
+)
+cat(
+  "Number of output taxa:",
+  ncol(mlp_fold_data[[1]]$Y_train),
+  "\n"
+)
+```
+
+We'll start with a fully connected deep learning network.
+```{r}
+# Define MLP architecture
+mlp_model = nn_module(
+  "MLP",
+  
+  initialize = function(
+    input_size,
+    output_size,
+    hidden_size_1 = 256,
+    hidden_size_2 = 128,
+    dropout_rate = 0.3
+  ) {
+    self$fc1 = nn_linear(input_size, hidden_size_1)
+    self$fc2 = nn_linear(hidden_size_1, hidden_size_2)
+    self$output = nn_linear(hidden_size_2, output_size)
+    
+    self$relu = nn_relu()
+    self$dropout = nn_dropout(p = dropout_rate)
+    self$sigmoid = nn_sigmoid()
+  },
+  
+  forward = function(x) {
+    x = self$fc1(x)
+    x = self$relu(x)
+    x = self$dropout(x)
+    
+    x = self$fc2(x)
+    x = self$relu(x)
+    x = self$dropout(x)
+    
+    x = self$output(x)
+    x = self$sigmoid(x)
+    
+    x
+  }
+)
+```
+
