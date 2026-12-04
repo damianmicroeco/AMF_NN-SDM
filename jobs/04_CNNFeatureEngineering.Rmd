@@ -1,0 +1,132 @@
+---
+title: "04_CNNFeatureEngineering"
+output: html_document
+---
+
+## Preface
+
+In `03_CNNArchitectureTraining.Rmd`, we developed and evaluated a multi-output convolutional neural network (CNN) for modelling the distributions of Australian AMF. The selected baseline uses the original three-layer CNN architecture, 33 × 33 environmental patches, a dropout rate of 0.3, and weight decay of 0.001 which improved predictive performance over the original CNN. This updated CNN is the new baseline we will try to improve by engineering features from some of the categorical data as well as using phylogenetic distances and distance to coastline.
+
+Why phylogenetic distance instead of co-occurrence? Rather than using observed presence/absence of other taxa at a sample location as additional predictors because that might introduce data leakage, we will incorporate a fixed phylogenetic distance or similarity structure into the model.
+
+We will use distance to the oceanic coastline as an additional continuous predictor. This may help the model distinguish coastal and inland environments and account for potential relationships between AMF distributions and proximity to the ocean. Negative values in the signed-distance representation will be set to exactly zero because the low precision of some of the original longitude-latitude coordinates placed the coordinate in the ocean after projection.
+
+The workflow will be:
+
+1. Load baseline data and model configuration: Load the saved CNN environment, including the prepared fold datasets, preprocessing metadata, baseline predictions, and evaluation metrics.
+
+2. Investigate categorical predictors: Examine the ecological meaning and structure of the categorical environmental variables to identify suitable candidates for distance-based representations.
+
+3. Develop categorical distance metrics: Investigate and implement ecologically meaningful distances for selected soil, vegetation, and biogeographic classifications, avoiding arbitrary numerical encodings.
+
+4. Incorporate phylogenetic relationships: Investigate an appropriate representation of phylogenetic distances among AMF taxa that can inform the multi-output modelling framework without introducing response leakage.
+
+5. Calculate coastline distance: Prepare a continuous distance-to-coastline predictor, setting all negative signed-distance values to zero.
+
+That will be the end of this script since the overall goal is solely data engineering. Experimentation of including these predictors in the CNN will happen in a subsequent script. After that next round of experimentation, we will then test differences in patch size as a potential way of incorporating more spatial information or less noisy spatial information into the CNN.
+
+The assumed working directory is the jobs folder.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(torch)
+library(terra)
+```
+
+## 1. Load baseline data and model configuration.
+
+```{r}
+# Set terra options
+terraOptions(
+  tempdir = "../processed_data/terra_temp",
+  memfrac = 0.5,
+  progress = 1
+)
+
+# Load baseline CNN environment
+loaded_objects = load(
+  "../processed_data/CNN_weight_decay_baseline_environment.RData"
+)
+
+# Display objects restored from the baseline environment
+loaded_objects
+```
+
+```{r}
+# Check that the essential baseline objects are available
+required_objects = c(
+  "cnn_fold_data",
+  "cnn_preprocessing",
+  "sample_folds",
+  "cnn_oof_predictions",
+  "cnn_Y",
+  "cnn_weight_decay_taxon_metrics"
+)
+
+missing_objects = setdiff(
+  required_objects,
+  ls()
+)
+
+if (length(missing_objects) > 0) {
+  stop(
+    "Missing required objects: ",
+    paste(missing_objects, collapse = ", ")
+  )
+}
+
+# Summarize baseline data
+cat("Number of spatial folds:", length(cnn_fold_data), "\n")
+cat("Number of samples:", nrow(cnn_oof_predictions), "\n")
+cat("Number of taxa:", ncol(cnn_oof_predictions), "\n")
+cat("Number of environmental channels:", cnn_preprocessing$n_channels, "\n")
+cat("Patch size:", cnn_preprocessing$patch_size, "\n")
+cat("Patch radius:", cnn_preprocessing$patch_radius, "\n")
+
+# Confirm selected training configuration
+cat("Dropout rate:", dropout_rate_exp3_2, "\n")
+cat("Weight decay:", weight_decay_exp3_2, "\n")
+```
+
+## 2. Investigate categorical predictors.
+
+```{r}
+# Identify categorical predictors
+categorical_predictors = cnn_preprocessing$categorical_predictors
+
+# Display categorical predictor names
+categorical_predictors
+
+# Display number of levels for each categorical predictor
+category_level_summary = data.frame(
+  Predictor = categorical_predictors,
+  Number_of_levels = sapply(
+    cnn_preprocessing$category_levels[categorical_predictors],
+    length
+  )
+)
+
+category_level_summary
+```
+
+```{r}
+# Inspect vegetation-related layers in the complete environmental cube
+complete_cube = rast("../processed_data/complete_cube.tif")
+
+vegetation_layers = grep(
+  "MVG|MVS",
+  names(complete_cube),
+  value = TRUE,
+  ignore.case = TRUE
+)
+
+vegetation_layers
+```
+
+## 3. Develop categorical distance metrics.
+
+## 4. Incorporate phylogenetic relationships.
+
+## 5. Calculate coastline distance.

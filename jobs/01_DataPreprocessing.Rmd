@@ -1403,6 +1403,58 @@ global(
 ```
 Yep. Most of the missingness was from the oceans. We are only missing like .11% of terrestrial cells. MVG values are usable!
 
+In an earlier run, I had removed the VEGPROP1 and NVIS IDs from the complete cube. This code chunk here will recreate VEGPROP1 and add that and NVIS ID to the complete cube.
+```{r}
+# Extract VEGPROP1 layers from all eight jurisdictions
+NV_VEGPROP1 = complete_cube[[
+  c(
+    "TAS_8", "ACT_8", "NSW_8", "NT_8",
+    "QLD_8", "SA_8", "WA_8", "VIC_8"
+  )
+]]
+
+# Combine the eight jurisdictions into one national raster
+NV_VEGPROP1_national = NV_VEGPROP1[[1]]
+
+for (i in 2:nlyr(NV_VEGPROP1)) {
+  NV_VEGPROP1_national = cover(
+    NV_VEGPROP1_national,
+    NV_VEGPROP1[[i]]
+  )
+}
+
+names(NV_VEGPROP1_national) = "NV_VEGPROP1"
+
+# Combine the two derived NVIS predictors
+NV_derived_predictors = c(
+  NV_MVG_national,
+  NV_VEGPROP1_national
+)
+
+# Add the derived predictors to the environmental cube
+complete_cube = c(
+  complete_cube,
+  NV_derived_predictors
+)
+
+# Save the derived predictors for the later CNN imputation workflow
+writeRaster(
+  NV_derived_predictors,
+  "../processed_data/rasters/NV_derived_predictors.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=LZW", "BIGTIFF=YES")
+  )
+)
+
+# Confirm the new layers are present
+names(complete_cube)[
+  names(complete_cube) %in% c("NV_MVG", "NV_VEGPROP1")
+]
+```
+
+
 I think we can say we've finished the audit for NVIS.
 
 ```{r}
@@ -1475,7 +1527,9 @@ required_layers = c(
   "IU_ID_TYPE",
   "IU_ID_MGT_PLAN",
   "IU_ID_ZONE_TYPE",
-  "SA_ID_mapsymbol"
+  "SA_ID_mapsymbol",
+  "NV_MVG",
+  "NV_VEGPROP1"
 )
 
 # Check that all requested layers exist
@@ -1644,7 +1698,7 @@ names(environmental_values)
 ## 4. Handle missingness and data types
 
 ```{r}
-## Missingness audit of all 28 environmental layers
+## Missingness audit of all environmental layers
 missingness_audit = environmental_values %>%
   select(-sample_number) %>%
   summarise(
@@ -1667,10 +1721,10 @@ missingness_audit = environmental_values %>%
 missingness_audit
 ```
 
-There's quite a bit of missingness in the IU and veg_mvs31e data. Protected areas make sense since they are probably not mapping a protected area. Let's plot the other layer to see why.
+There's quite a bit of missingness in the IU and veg_mvs31e and VEGPROP1 data. Protected areas make sense since they are probably not mapping a protected area. Let's plot the other layer to see why.
 
 ```{r}
-# Plot all 28 selected environmental layers
+# Plot all selected environmental layers
 for (layer in setdiff(names(environmental_values), "sample_number")) {
   
   raster_layer = layer
@@ -1685,12 +1739,12 @@ for (layer in setdiff(names(environmental_values), "sample_number")) {
   )
 }
 ```
-Everything looks as expected. NAs in IU layers are meaningful. They represent unprotected areas. TE_Veg_mvs31e_aus1 will be removed because it is actually the MVS labels from an older version of NVIS than we are using now.
+Everything looks as expected. NAs in IU layers are meaningful. They represent unprotected areas. TE_Veg_mvs31e_aus1 will be removed because it is actually the MVS labels from an older version of NVIS than we are using now. Many states don't have vegetation proportion so let's remove that too.
 
 ```{r}
 # Remove outdated, patchy vegetation predictor
 environmental_values = environmental_values %>%
-  select(-TE_Veg_mvs31e_aus1)
+  select(-c(TE_Veg_mvs31e_aus1, NV_VEGPROP1))
 
 # Label unprotected areas in IU predictors
 IU_layers = c(
@@ -1772,7 +1826,8 @@ categorical_predictors = c(
   "TE_Veg_landuse_18class",
   "IU_ID_TYPE",
   "IU_ID_MGT_PLAN",
-  "IU_ID_ZONE_TYPE"
+  "IU_ID_ZONE_TYPE",
+  "NV_MVG"
 )
 
 # Verify predictor classification
@@ -1846,6 +1901,7 @@ dim(sample_coordinates_projected)
 colSums(is.na(sample_coordinates_projected))
 head(sample_coordinates_projected)
 ```
+
 ```{r}
 ## Establish spatial cross-validation set-up to be shared between MLP and CNN
 # Identify unique sampling locations
@@ -3110,7 +3166,8 @@ cnn_predictor_names = c(
   "TE_Veg_landuse_18class",
   "IU_ID_TYPE",
   "IU_ID_MGT_PLAN",
-  "IU_ID_ZONE_TYPE"
+  "IU_ID_ZONE_TYPE",
+  "NV_MVG"
 )
 
 # Define continuous raster layers
@@ -3143,7 +3200,8 @@ categorical_raster_layers = c(
   "TE_Veg_landuse_18class",
   "IU_ID_TYPE",
   "IU_ID_MGT_PLAN",
-  "IU_ID_ZONE_TYPE"
+  "IU_ID_ZONE_TYPE",
+  "NV_MVG"
 )
 
 # Define protected-area layers
@@ -3165,6 +3223,16 @@ mask_dir = "../processed_data/CNN_imputation_masks"
 
 # Read raster cube from disk
 complete_cube = rast(cube_file)
+
+# Append the derived NVIS predictors
+NV_derived_predictors = rast(
+  "../processed_data/rasters/NV_derived_predictors.tif"
+)
+
+complete_cube = c(
+  complete_cube,
+  NV_derived_predictors
+)
 
 # Check that all requested layers exist
 missing_layers = setdiff(
@@ -3942,7 +4010,8 @@ categorical_raster_layers = c(
   "TE_Soil_GenericSoilGroups",
   "TE_Veg_landuse_18class",
   "IU_ID_TYPE",
-  "IU_ID_MGT_PLAN"
+  "IU_ID_MGT_PLAN",
+  "NV_MVG"
 )
 
 # Define protected-area layers
@@ -4578,7 +4647,7 @@ cnn_continuous_predictors = c(
 cnn_categorical_predictors = c(
   "IB_IBRA_ID", "TE_Soil_ASC", "TE_Soil_Atlas",
   "TE_Soil_GenericSoilGroups", "TE_Veg_landuse_18class",
-  "IU_ID_TYPE", "IU_ID_MGT_PLAN"
+  "IU_ID_TYPE", "IU_ID_MGT_PLAN", "NV_MVG"
 )
 
 stopifnot(
@@ -5681,7 +5750,7 @@ cnn_preprocessing = list(
   terrestrial_mask_definition = "1 = terrestrial, 0 = outside terrestrial coverage",
   patch_size = 33,
   patch_radius = 16,
-  n_channels = 202,
+  n_channels = length(cnn_final_channel_names),
   sample_folds = cnn_dataset$sample_folds
 )
 
