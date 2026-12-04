@@ -1,0 +1,3188 @@
+---
+title: "03_CNNArchitectureTraining"
+output: html_document
+---
+
+## Preface
+
+In 00 and 01, we collected, combined, transformed, cleaned, imputed, diagnosed, and saved the input data for an MLP and CNN. Samples are in the same order and follow the same spatial fold structure in both datasets to make the two approaches more comparable.
+
+In these first sets of neural networks, we are not including spatial distance to coastal or aquatic environments, nor are we including the soil atlas. Some coastal and aquatic environmental information may still be captured by the CNNs through the spatial patterns of 0s in the input patches. The soil atlas provides a highly qualitative description of different soil groups, and it is not clear where one group meaningfully ends and another begins. We may eventually need to engineer a distance metric based on semantic relationships using natural language processing (NLP) to make this information usable.
+
+Here, we are building the CNN. Unlike the MLP, which uses environmental values extracted at individual sample locations, the CNN uses spatial patches surrounding each sample to learn patterns and relationships among neighboring environmental values.
+
+The proposed workflow is:
+
+1. Load the prepared CNN fold datasets and preprocessing metadata.
+2. Define the multi-output CNN architecture.
+3. Configure the loss function, optimizer, and training controls.
+4. Train and validate across the five spatial folds.
+5. Generate out-of-fold predictions.
+6. Evaluate performance across taxa and folds.
+7. Save trained models, predictions, and evaluation results.
+
+The assumed working directory is the jobs folder.
+
+```{r}
+library(torch)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(pROC)
+library(PRROC)
+```
+
+## 1. Load the prepared CNN fold datasets and preprocessing metadata.
+
+Load and check the CNN data.
+```{r}
+cnn_fold_data = readRDS("../processed_data/CNN_fold_data.rds")
+cnn_preprocessing = readRDS("../processed_data/CNN_preprocessing.rds")
+sample_folds = read.csv("../processed_data/spatial_folds.csv", stringsAsFactors = FALSE)
+
+names(cnn_preprocessing)
+length(cnn_fold_data)
+
+lapply(cnn_fold_data, names)
+
+lapply(cnn_fold_data, function(x) {
+  lapply(x, dim)
+})
+
+# Inspect input channels
+cnn_preprocessing$channel_names
+
+cnn_preprocessing$continuous_predictors
+
+cnn_preprocessing$categorical_predictors
+
+cnn_preprocessing$n_channels
+
+cnn_preprocessing$patch_size
+cnn_preprocessing$patch_radius
+
+# Inspect missing values in the first training fold
+X = cnn_fold_data[[1]]$X_train
+
+sum(is.na(X))
+sum(!is.finite(X))
+
+# Inspect the range of all input values
+range(X, na.rm = TRUE)
+
+# Inspect the terrestrial mask channel
+mask_channel = which(cnn_preprocessing$channel_names == "terrestrial_mask")
+
+range(X[, , , mask_channel], na.rm = TRUE)
+
+# Check missing and non-finite values across all folds
+fold_input_checks = lapply(seq_along(cnn_fold_data), function(i) {
+  X_train = cnn_fold_data[[i]]$X_train
+  X_val = cnn_fold_data[[i]]$X_val
+
+  data.frame(
+    Fold = i,
+    Train_NA = sum(is.na(X_train)),
+    Val_NA = sum(is.na(X_val)),
+    Train_nonfinite = sum(!is.finite(X_train)),
+    Val_nonfinite = sum(!is.finite(X_val))
+  )
+})
+
+fold_input_checks = bind_rows(fold_input_checks)
+
+fold_input_checks
+```
+
+## 2. Define the multi-output CNN architecture.
+We will start with a relatively straightforward multi-output 2D CNN as the baseline before including things like positive weights and other configurations:
+1. Convolutional layer: 32 filters, 3 × 3 kernel.
+2. Convolutional layer: 64 filters, 3 × 3 kernel.
+3. Convolutional layer: 128 filters, 3 × 3 kernel.
+4. Global average pooling to summarize spatial features.
+5. Fully connected layer with dropout.
+6. Output layer with 147 units, one per VT.
+
+```{r}
+# Define multi-output CNN architecture
+cnn_model = nn_module(
+  "CNN",
+  initialize = function(input_channels, output_size,
+                        dropout_rate = 0.3) {
+
+    self$conv1 = nn_conv2d(
+      in_channels = input_channels,
+      out_channels = 32,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn1 = nn_batch_norm2d(32)
+
+    self$conv2 = nn_conv2d(
+      in_channels = 32,
+      out_channels = 64,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn2 = nn_batch_norm2d(64)
+
+    self$conv3 = nn_conv2d(
+      in_channels = 64,
+      out_channels = 128,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn3 = nn_batch_norm2d(128)
+
+    self$relu = nn_relu()
+    self$pool = nn_adaptive_avg_pool2d(output_size = c(1, 1))
+    self$dropout = nn_dropout(p = dropout_rate)
+
+    self$output = nn_linear(128, output_size)
+    self$sigmoid = nn_sigmoid()
+  },
+
+  forward = function(x) {
+
+    x = self$conv1(x)
+    x = self$bn1(x)
+    x = self$relu(x)
+
+    x = self$conv2(x)
+    x = self$bn2(x)
+    x = self$relu(x)
+
+    x = self$conv3(x)
+    x = self$bn3(x)
+    x = self$relu(x)
+
+    x = self$pool(x)
+    x = torch_flatten(x, start_dim = 2)
+    x = self$dropout(x)
+
+    x = self$output(x)
+    x = self$sigmoid(x)
+
+    x
+  }
+)
+
+# Instantiate CNN
+model = cnn_model(
+  input_channels = cnn_preprocessing$n_channels,
+  output_size = ncol(cnn_fold_data[[1]]$Y_train)
+)
+
+# Display model architecture
+model
+```
+
+## 3. Configure the loss function, optimizer, and training controls.
+
+```{r}
+# Define CNN training controls
+learning_rate = 0.001
+weight_decay = 0.0001
+batch_size = 32
+max_epochs = 200
+patience = 20
+min_delta = 0.0001
+dropout_rate = 0.3
+
+# Define binary cross-entropy loss
+loss_function = nn_bce_loss()
+
+# Define optimizer configuration
+optimizer_function = function(model) {
+  optim_adam(
+    model$parameters,
+    lr = learning_rate,
+    weight_decay = weight_decay
+  )
+}
+
+# Display CNN training configuration
+training_config = data.frame(
+  Parameter = c(
+    "Learning rate",
+    "Weight decay",
+    "Batch size",
+    "Maximum epochs",
+    "Early stopping patience",
+    "Minimum improvement",
+    "Dropout rate"
+  ),
+  Value = c(
+    learning_rate,
+    weight_decay,
+    batch_size,
+    max_epochs,
+    patience,
+    min_delta,
+    dropout_rate
+  )
+)
+
+training_config
+```
+
+```{r}
+# Define CNN training function
+train_cnn = function(fold_data, fold_number) {
+
+  # Extract fold data
+  X_train = fold_data$X_train
+  X_val = fold_data$X_val
+  Y_train = fold_data$Y_train
+  Y_val = fold_data$Y_val
+
+  # Convert input arrays to channels-first format
+  X_train = aperm(X_train, c(1, 4, 2, 3))
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert data to torch tensors
+  X_train = torch_tensor(X_train, dtype = torch_float())
+  X_val = torch_tensor(X_val, dtype = torch_float())
+  Y_train = torch_tensor(Y_train, dtype = torch_float())
+  Y_val = torch_tensor(Y_val, dtype = torch_float())
+
+  # Initialize model and optimizer
+  model = cnn_model(
+    input_channels = dim(X_train)[2],
+    output_size = dim(Y_train)[2],
+    dropout_rate = dropout_rate
+  )
+
+  optimizer = optimizer_function(model)
+
+  # Initialize training controls
+  best_val_loss = Inf
+  best_model_state = NULL
+  epochs_without_improvement = 0
+
+  # Initialize training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in seq_len(max_epochs)) {
+
+    model$train()
+
+    train_loss_total = 0
+    train_observations = 0
+
+    # Shuffle training observations
+    indices = sample(seq_len(dim(X_train)[1]))
+
+    # Mini-batch training
+    for (start in seq(1, length(indices), by = batch_size)) {
+
+      batch_indices = indices[
+        start:min(start + batch_size - 1, length(indices))
+      ]
+
+      x_batch = X_train[batch_indices, , , ]
+      y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(x_batch)
+      loss = loss_function(predictions, y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+
+      train_observations = train_observations +
+        length(batch_indices)
+    }
+
+    train_loss = train_loss_total / train_observations
+
+    # Calculate validation loss
+    model$eval()
+
+    val_loss_total = 0
+    val_observations = 0
+
+    with_no_grad({
+
+      for (start in seq(1, dim(X_val)[1], by = batch_size)) {
+
+        batch_indices = start:min(
+          start + batch_size - 1,
+          dim(X_val)[1]
+        )
+
+        x_batch = X_val[batch_indices, , , ]
+        y_batch = Y_val[batch_indices, ]
+
+        predictions = model(x_batch)
+        loss = loss_function(predictions, y_batch)
+
+        val_loss_total = val_loss_total +
+          loss$item() * length(batch_indices)
+
+        val_observations = val_observations +
+          length(batch_indices)
+      }
+    })
+
+    val_loss = val_loss_total / val_observations
+
+    # Record epoch history
+    history = bind_rows(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+      epochs_without_improvement = 0
+
+    } else {
+
+      epochs_without_improvement = epochs_without_improvement + 1
+    }
+
+    # Display progress
+    if (epoch %% 10 == 0 || epoch == 1) {
+      cat(
+        "Fold:", fold_number,
+        "| Epoch:", epoch,
+        "| Training loss:", round(train_loss, 4),
+        "| Validation loss:", round(val_loss, 4),
+        "\n"
+      )
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      cat(
+        "Early stopping at epoch", epoch,
+        "for fold", fold_number, "\n"
+      )
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  # Return trained model and history
+  list(
+    model = model,
+    history = history,
+    best_val_loss = best_val_loss,
+    best_epoch = history$epoch[which.min(history$val_loss)]
+  )
+}
+```
+
+Let's test this on the first fold to make sure we can run it.
+
+```{r}
+test_max_epochs = max_epochs
+test_patience = patience
+
+max_epochs = 3
+patience = 3
+
+test_cnn = train_cnn(
+  fold_data = cnn_fold_data[[1]],
+  fold_number = 1
+)
+
+max_epochs = test_max_epochs
+patience = test_patience
+
+# Inspect the results
+test_cnn$history
+test_cnn$best_val_loss
+test_cnn$best_epoch
+```
+It works! It runs and validation and training losses drop substantially, at least in the first 3 epochs.
+
+## 4. Train and validate across the five spatial folds.
+
+```{r}
+# Train CNN across five spatial folds
+cnn_results = lapply(seq_along(cnn_fold_data), function(i) {
+
+  train_cnn(
+    fold_data = cnn_fold_data[[i]],
+    fold_number = i
+  )
+})
+```
+Plot training and validation losses.
+
+```{r}
+# Combine training histories across folds
+cnn_history = bind_rows(
+  lapply(seq_along(cnn_results), function(i) {
+    cnn_results[[i]]$history %>%
+      mutate(fold = i)
+  })
+)
+
+# Set fold as a factor
+cnn_history$fold = factor(cnn_history$fold)
+
+# Plot CNN training and validation losses
+ggplot(cnn_history, aes(x = epoch)) +
+  geom_line(aes(y = train_loss, colour = "Training")) +
+  geom_line(aes(y = val_loss, colour = "Validation")) +
+  facet_wrap(~ fold, scales = "free_x") +
+  labs(
+    title = "CNN Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary Cross-Entropy Loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(hjust = 0.5)
+  )
+
+# Summarise CNN training performance by fold
+cnn_training_summary = data.frame(
+  Fold = seq_along(cnn_results),
+  Best_epoch = sapply(cnn_results, function(x) x$best_epoch),
+  Best_val_loss = sapply(cnn_results, function(x) x$best_val_loss)
+)
+
+cnn_training_summary
+```
+The models all converge relatively early and at about the same level of loss. Like in the MLP, fold 5 has the higher loss or poorer performance so they're might be something about that spatial fold that impacts predictions. I think we can move to out-of-fold predictions from here.
+
+## 5. Generate out-of-fold predictions.
+
+```{r}
+# Inspect spatial fold assignments
+names(sample_folds)
+head(sample_folds)
+
+# Initialise out-of-fold prediction matrix
+n_samples = nrow(sample_folds)
+n_taxa = ncol(cnn_fold_data[[1]]$Y_val)
+
+cnn_oof_predictions = matrix(
+  NA_real_,
+  nrow = n_samples,
+  ncol = n_taxa
+)
+
+rownames(cnn_oof_predictions) = sample_folds$sample_number
+colnames(cnn_oof_predictions) = colnames(cnn_fold_data[[1]]$Y_val)
+
+# Check matrix dimensions
+dim(cnn_oof_predictions)
+
+# Generate out-of-fold predictions
+for (i in seq_along(cnn_results)) {
+
+  # Identify validation samples for this fold
+  val_indices = which(sample_folds$fold == i)
+
+  # Extract validation inputs
+  X_val = cnn_fold_data[[i]]$X_val
+
+  # Convert inputs to channels-first format
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert inputs to torch tensor
+  X_val = torch_tensor(X_val, dtype = torch_float())
+
+  # Generate predictions
+  cnn_results[[i]]$model$eval()
+
+  with_no_grad({
+    predictions = cnn_results[[i]]$model(X_val)
+  })
+
+  # Store predictions in original sample order
+  cnn_oof_predictions[val_indices, ] =
+    as.array(predictions)
+}
+```
+
+```{r}
+# Check prediction matrix
+dim(cnn_oof_predictions)
+
+# Check missing predictions
+sum(is.na(cnn_oof_predictions))
+
+# Check non-finite predictions
+sum(!is.finite(cnn_oof_predictions))
+
+# Check prediction range
+range(cnn_oof_predictions, na.rm = TRUE)
+
+# Confirm all predictions are probabilities
+all(
+  cnn_oof_predictions >= 0 &
+  cnn_oof_predictions <= 1
+)
+
+# Confirm sample and taxon names
+head(rownames(cnn_oof_predictions))
+head(colnames(cnn_oof_predictions))
+```
+
+## 6. Evaluate performance across taxa and folds.
+
+```{r}
+# Inspect available response objects
+ls(pattern = "Y|response")
+
+# Initialise complete response matrix
+cnn_Y = matrix(
+  NA_real_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(cnn_fold_data[[1]]$Y_val)
+)
+
+rownames(cnn_Y) = sample_folds$sample_number
+colnames(cnn_Y) = colnames(cnn_fold_data[[1]]$Y_val)
+
+# Reconstruct responses from validation folds
+for (i in seq_along(cnn_fold_data)) {
+
+  val_indices = which(sample_folds$fold == i)
+
+  cnn_Y[val_indices, ] =
+    cnn_fold_data[[i]]$Y_val
+}
+
+# Check reconstructed response matrix
+dim(cnn_Y)
+sum(is.na(cnn_Y))
+range(cnn_Y, na.rm = TRUE)
+
+# Confirm sample and taxon alignment
+identical(rownames(cnn_Y), rownames(cnn_oof_predictions))
+identical(colnames(cnn_Y), colnames(cnn_oof_predictions))
+```
+
+```{r}
+# Initialise performance metric vectors
+cnn_roc_auc = rep(NA_real_, ncol(cnn_Y))
+cnn_pr_auc = rep(NA_real_, ncol(cnn_Y))
+
+# Calculate metrics for each VT
+for (j in seq_len(ncol(cnn_Y))) {
+
+  observed = cnn_Y[, j]
+  predicted = cnn_oof_predictions[, j]
+
+  # Calculate ROC-AUC when both classes are present
+  if (length(unique(observed)) == 2) {
+
+    roc_result = roc(
+      response = observed,
+      predictor = predicted,
+      quiet = TRUE
+    )
+
+    cnn_roc_auc[j] = as.numeric(auc(roc_result))
+  }
+
+  # Calculate PR-AUC when both classes are present
+  if (sum(observed == 1) > 0 &&
+      sum(observed == 0) > 0) {
+
+    pr_result = pr.curve(
+      scores.class0 = predicted[observed == 1],
+      scores.class1 = predicted[observed == 0],
+      curve = FALSE
+    )
+
+    cnn_pr_auc[j] = pr_result$auc.integral
+  }
+}
+
+# Assemble per-taxon performance metrics
+cnn_taxon_metrics = data.frame(
+  VT_ID = colnames(cnn_Y),
+  ROC_AUC = cnn_roc_auc,
+  PR_AUC = cnn_pr_auc
+)
+
+# Summarise metric distributions
+cnn_metric_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean = c(
+    mean(cnn_roc_auc, na.rm = TRUE),
+    mean(cnn_pr_auc, na.rm = TRUE)
+  ),
+  Median = c(
+    median(cnn_roc_auc, na.rm = TRUE),
+    median(cnn_pr_auc, na.rm = TRUE)
+  ),
+  SD = c(
+    sd(cnn_roc_auc, na.rm = TRUE),
+    sd(cnn_pr_auc, na.rm = TRUE)
+  )
+)
+
+cnn_metric_summary
+```
+
+CNN is providing a modest improvement over the weighted MLP. Standard deviation in ROC-AUC is lower which might suggest that spatial context helps link environmental patterns to taxa occurrence better than the MLP.
+
+Let's compare performance across taxa.
+
+```{r}
+# Summarise per-taxon performance distributions
+summary(cnn_taxon_metrics[, c("ROC_AUC", "PR_AUC")])
+
+# Count taxa above selected ROC-AUC thresholds
+data.frame(
+  Threshold = c(0.5, 0.6, 0.7, 0.8),
+  Number_of_taxa = sapply(
+    c(0.5, 0.6, 0.7, 0.8),
+    function(x) sum(cnn_taxon_metrics$ROC_AUC > x, na.rm = TRUE)
+  )
+)
+```
+
+The CNN appears to be way more consistent across taxa than the MLP or even the other SDMs while performing similar to or marginally better. That's actually kind of interesting.
+
+What role does taxon prevalence play in performance?
+
+```{r}
+# Calculate taxon prevalence
+cnn_prevalence = colMeans(cnn_Y)
+
+# Add prevalence and baseline comparison to taxon metrics
+cnn_taxon_metrics$Prevalence = cnn_prevalence
+cnn_taxon_metrics$PR_AUC_baseline = cnn_prevalence
+cnn_taxon_metrics$PR_AUC_improvement =
+  cnn_taxon_metrics$PR_AUC - cnn_taxon_metrics$PR_AUC_baseline
+
+# Summarise improvement over the prevalence baseline
+summary(cnn_taxon_metrics$PR_AUC_improvement)
+
+# Plot PR-AUC against taxon prevalence
+ggplot(
+  cnn_taxon_metrics,
+  aes(x = Prevalence, y = PR_AUC)
+) +
+  geom_point(alpha = 0.7) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title = "CNN precision-recall performance by taxon prevalence",
+    x = "Taxon prevalence",
+    y = "PR-AUC"
+  ) +
+  theme_minimal()
+
+# Count taxa above, equal to, or below the prevalence baseline
+table(
+  Performance = ifelse(
+    cnn_taxon_metrics$PR_AUC_improvement > 0,
+    "Above baseline",
+    ifelse(
+      cnn_taxon_metrics$PR_AUC_improvement < 0,
+      "Below baseline",
+      "Equal to baseline"
+    )
+  )
+)
+```
+
+```{r}
+# Examine correlation between taxon prevalence and predictive performance
+cor(
+  cnn_taxon_metrics$Prevalence,
+  cnn_taxon_metrics$ROC_AUC,
+  method = "spearman"
+)
+
+cor(
+  cnn_taxon_metrics$Prevalence,
+  cnn_taxon_metrics$PR_AUC,
+  method = "spearman"
+)
+
+# Examine association between prevalence and PR-AUC improvement
+cor(
+  cnn_taxon_metrics$Prevalence,
+  cnn_taxon_metrics$PR_AUC_improvement,
+  method = "spearman"
+)
+```
+The marginally lower relationship between PR-AUC improvement and prevalence compared to PR-AUC suggests that we may be able to limit the role of prevalence on model performance by including a positive weight. This may increase false positives, but for a field biologist looking for these taxa that may still be reasonable.
+
+Let's try including a positive weight.
+
+## Experiment 0: Weighted CNN trial
+```{r}
+# Define weighted binary cross-entropy loss
+weighted_bce_loss = function(predictions, targets, positive_weights) {
+
+  weights = torch_tensor(
+    positive_weights,
+    dtype = torch_float()
+  )
+
+  element_loss = nnf_binary_cross_entropy(
+    predictions,
+    targets,
+    reduction = "none"
+  )
+
+  observation_weights = 1 + targets * (weights - 1)
+
+  loss = (element_loss * observation_weights)$mean()
+
+  loss
+}
+```
+
+```{r}
+# Define weighted CNN training function
+train_cnn_weighted = function(fold_data, fold_number) {
+
+  # Extract fold data
+  X_train = fold_data$X_train
+  X_val = fold_data$X_val
+  Y_train = fold_data$Y_train
+  Y_val = fold_data$Y_val
+
+  # Calculate taxon-specific positive-class weights
+  positive_counts = colSums(Y_train)
+  negative_counts = nrow(Y_train) - positive_counts
+  
+  # WARNING: taxa will need to have at least one occurrence in every training fold otherwise you divide by 0 which is a no-no.
+  positive_weights = negative_counts / positive_counts
+
+  # Convert input arrays to channels-first format
+  X_train = aperm(X_train, c(1, 4, 2, 3))
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert data to torch tensors
+  X_train = torch_tensor(X_train, dtype = torch_float())
+  X_val = torch_tensor(X_val, dtype = torch_float())
+  Y_train = torch_tensor(Y_train, dtype = torch_float())
+  Y_val = torch_tensor(Y_val, dtype = torch_float())
+
+  # Initialize model and optimizer
+  model = cnn_model(
+    input_channels = dim(X_train)[2],
+    output_size = dim(Y_train)[2],
+    dropout_rate = dropout_rate
+  )
+
+  optimizer = optimizer_function(model)
+
+  # Initialize training controls
+  best_val_loss = Inf
+  best_model_state = NULL
+  epochs_without_improvement = 0
+
+  # Initialize training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in seq_len(max_epochs)) {
+
+    model$train()
+
+    train_loss_total = 0
+    train_observations = 0
+
+    # Shuffle training observations
+    indices = sample(seq_len(dim(X_train)[1]))
+
+    # Mini-batch training
+    for (start in seq(1, length(indices), by = batch_size)) {
+
+      batch_indices = indices[
+        start:min(start + batch_size - 1, length(indices))
+      ]
+
+      x_batch = X_train[batch_indices, , , ]
+      y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(x_batch)
+      loss = weighted_bce_loss(
+        predictions,
+        y_batch,
+        positive_weights
+      )
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+
+      train_observations = train_observations +
+        length(batch_indices)
+    }
+
+    train_loss = train_loss_total / train_observations
+
+    # Calculate unweighted validation loss
+    model$eval()
+
+    val_loss_total = 0
+    val_observations = 0
+
+    with_no_grad({
+
+      for (start in seq(1, dim(X_val)[1], by = batch_size)) {
+
+        batch_indices = start:min(
+          start + batch_size - 1,
+          dim(X_val)[1]
+        )
+
+        x_batch = X_val[batch_indices, , , ]
+        y_batch = Y_val[batch_indices, ]
+
+        predictions = model(x_batch)
+        loss = loss_function(predictions, y_batch)
+
+        val_loss_total = val_loss_total +
+          loss$item() * length(batch_indices)
+
+        val_observations = val_observations +
+          length(batch_indices)
+      }
+    })
+
+    val_loss = val_loss_total / val_observations
+
+    # Record epoch history
+    history = bind_rows(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+      epochs_without_improvement = 0
+
+    } else {
+
+      epochs_without_improvement = epochs_without_improvement + 1
+    }
+
+    # Display progress
+    if (epoch %% 10 == 0 || epoch == 1) {
+      cat(
+        "Fold:", fold_number,
+        "| Epoch:", epoch,
+        "| Training loss:", round(train_loss, 4),
+        "| Validation loss:", round(val_loss, 4),
+        "\n"
+      )
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      cat(
+        "Early stopping at epoch", epoch,
+        "for fold", fold_number, "\n"
+      )
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  # Return trained model, history, and class weights
+  list(
+    model = model,
+    history = history,
+    best_val_loss = best_val_loss,
+    best_epoch = history$epoch[which.min(history$val_loss)],
+    positive_weights = positive_weights
+  )
+}
+```
+
+Because the positive weighting assumes every taxon occurs at least once in every training fold, we need to check that that is true. Otherwise you are dividing by 0 and that will return an error.
+
+```{r}
+# Check positive and negative observations in each training fold
+fold_weight_check = lapply(seq_along(cnn_fold_data), function(i) {
+
+  Y_train = cnn_fold_data[[i]]$Y_train
+
+  positive_counts = colSums(Y_train)
+  negative_counts = nrow(Y_train) - positive_counts
+
+  data.frame(
+    Fold = i,
+    Minimum_positives = min(positive_counts),
+    Taxa_without_positives = sum(positive_counts == 0),
+    Taxa_without_negatives = sum(negative_counts == 0)
+  )
+})
+
+fold_weight_check = bind_rows(fold_weight_check)
+
+fold_weight_check
+```
+In our case, all taxa occur at least once. The very rare taxa may have massive weights. We might need to cap their weights to the 95th percentile like in the MLP. But let's run without capping first.
+
+```{r}
+# Summarise positive-class weights for each fold
+fold_weight_summary = lapply(seq_along(cnn_fold_data), function(i) {
+
+  positive_counts = colSums(cnn_fold_data[[i]]$Y_train)
+  negative_counts = nrow(cnn_fold_data[[i]]$Y_train) - positive_counts
+
+  positive_weights = negative_counts / positive_counts
+
+  data.frame(
+    Fold = i,
+    Minimum = min(positive_weights),
+    Median = median(positive_weights),
+    Mean = mean(positive_weights),
+    Third_quartile = quantile(positive_weights, 0.75),
+    Maximum = max(positive_weights)
+  )
+})
+
+fold_weight_summary = bind_rows(fold_weight_summary)
+
+fold_weight_summary
+```
+
+```{r}
+# Train weighted CNN across all five spatial folds
+set.seed(123)
+
+cnn_weighted_results = lapply(seq_along(cnn_fold_data), function(i) {
+
+  train_cnn_weighted(
+    fold_data = cnn_fold_data[[i]],
+    fold_number = i
+  )
+
+})
+```
+
+```{r}
+# Combine weighted CNN training histories
+cnn_weighted_history = bind_rows(
+  lapply(seq_along(cnn_weighted_results), function(i) {
+
+    history = cnn_weighted_results[[i]]$history
+    history$Fold = factor(i)
+
+    history
+  })
+)
+
+# Reshape histories for plotting
+cnn_weighted_history_long = cnn_weighted_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "Dataset",
+    values_to = "Loss"
+  ) %>%
+  mutate(
+    Dataset = recode(
+      Dataset,
+      train_loss = "Training",
+      val_loss = "Validation"
+    )
+  )
+
+# Plot weighted CNN training and validation losses
+ggplot(
+  cnn_weighted_history_long,
+  aes(x = epoch, y = Loss, colour = Dataset)
+) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ Fold, scales = "free_y") +
+  labs(
+    title = "Weighted CNN Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary cross-entropy loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+```
+
+```{r}
+# Initialize weighted CNN out-of-fold predictions
+cnn_weighted_oof_predictions = matrix(
+  NA_real_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(cnn_fold_data[[1]]$Y_val)
+)
+
+rownames(cnn_weighted_oof_predictions) = sample_folds$sample_number
+colnames(cnn_weighted_oof_predictions) = colnames(cnn_fold_data[[1]]$Y_val)
+
+# Generate weighted CNN out-of-fold predictions
+for (i in seq_along(cnn_weighted_results)) {
+
+  # Identify validation samples
+  val_indices = which(sample_folds$fold == i)
+
+  # Extract and transform validation inputs
+  X_val = cnn_fold_data[[i]]$X_val
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+  X_val = torch_tensor(X_val, dtype = torch_float())
+
+  # Set model to evaluation mode
+  cnn_weighted_results[[i]]$model$eval()
+
+  # Generate predictions
+  with_no_grad({
+    predictions = cnn_weighted_results[[i]]$model(X_val)
+  })
+
+  # Store predictions in original sample order
+  cnn_weighted_oof_predictions[val_indices, ] = as.array(predictions)
+}
+
+# Check weighted CNN out-of-fold predictions
+cat("Dimensions:", dim(cnn_weighted_oof_predictions), "\n")
+cat("Missing predictions:", sum(is.na(cnn_weighted_oof_predictions)), "\n")
+cat("Non-finite predictions:", sum(!is.finite(cnn_weighted_oof_predictions)), "\n")
+cat("Prediction range:", range(cnn_weighted_oof_predictions, na.rm = TRUE), "\n")
+cat(
+  "All predictions are valid probabilities:",
+  all(
+    is.finite(cnn_weighted_oof_predictions) &
+    cnn_weighted_oof_predictions >= 0 &
+    cnn_weighted_oof_predictions <= 1
+  ),
+  "\n"
+)
+```
+
+```{r}
+# Initialize weighted CNN performance metrics
+cnn_weighted_roc_auc = rep(NA_real_, ncol(cnn_Y))
+cnn_weighted_pr_auc = rep(NA_real_, ncol(cnn_Y))
+
+# Calculate per-taxon ROC-AUC and PR-AUC
+for (j in seq_len(ncol(cnn_Y))) {
+
+  observed = cnn_Y[, j]
+  predicted = cnn_weighted_oof_predictions[, j]
+
+  if (length(unique(observed)) == 2) {
+
+    roc_result = roc(
+      response = observed,
+      predictor = predicted,
+      quiet = TRUE
+    )
+
+    cnn_weighted_roc_auc[j] = as.numeric(auc(roc_result))
+  }
+
+  if (sum(observed == 1) > 0 && sum(observed == 0) > 0) {
+
+    pr_result = pr.curve(
+      scores.class0 = predicted[observed == 1],
+      scores.class1 = predicted[observed == 0],
+      curve = FALSE
+    )
+
+    cnn_weighted_pr_auc[j] = pr_result$auc.integral
+  }
+}
+
+# Assemble weighted CNN taxon metrics
+cnn_weighted_taxon_metrics = data.frame(
+  VT_ID = colnames(cnn_Y),
+  ROC_AUC = cnn_weighted_roc_auc,
+  PR_AUC = cnn_weighted_pr_auc,
+  Prevalence = colMeans(cnn_Y)
+)
+
+cnn_weighted_taxon_metrics$PR_AUC_baseline =
+  cnn_weighted_taxon_metrics$Prevalence
+
+cnn_weighted_taxon_metrics$PR_AUC_improvement =
+  cnn_weighted_taxon_metrics$PR_AUC -
+  cnn_weighted_taxon_metrics$PR_AUC_baseline
+
+# Summarize weighted CNN performance
+cnn_weighted_metric_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean = c(
+    mean(cnn_weighted_taxon_metrics$ROC_AUC, na.rm = TRUE),
+    mean(cnn_weighted_taxon_metrics$PR_AUC, na.rm = TRUE)
+  ),
+  Median = c(
+    median(cnn_weighted_taxon_metrics$ROC_AUC, na.rm = TRUE),
+    median(cnn_weighted_taxon_metrics$PR_AUC, na.rm = TRUE)
+  ),
+  SD = c(
+    sd(cnn_weighted_taxon_metrics$ROC_AUC, na.rm = TRUE),
+    sd(cnn_weighted_taxon_metrics$PR_AUC, na.rm = TRUE)
+  )
+)
+
+cnn_weighted_metric_summary
+```
+
+Not much of an improvement by including weighting. And the result is a little more variable across taxa. Weighting probably isn't worth it. Let's just check per-taxon performance first.
+
+```{r}
+# Combine baseline and weighted CNN taxon metrics
+cnn_taxon_comparison = data.frame(
+  VT_ID = cnn_taxon_metrics$VT_ID,
+  Prevalence = cnn_taxon_metrics$Prevalence,
+  Baseline_ROC_AUC = cnn_taxon_metrics$ROC_AUC,
+  Weighted_ROC_AUC = cnn_weighted_taxon_metrics$ROC_AUC,
+  Baseline_PR_AUC = cnn_taxon_metrics$PR_AUC,
+  Weighted_PR_AUC = cnn_weighted_taxon_metrics$PR_AUC
+)
+
+# Calculate per-taxon performance changes
+cnn_taxon_comparison$ROC_AUC_change =
+  cnn_taxon_comparison$Weighted_ROC_AUC -
+  cnn_taxon_comparison$Baseline_ROC_AUC
+
+cnn_taxon_comparison$PR_AUC_change =
+  cnn_taxon_comparison$Weighted_PR_AUC -
+  cnn_taxon_comparison$Baseline_PR_AUC
+
+# Summarize per-taxon changes
+cnn_taxon_change_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean_change = c(
+    mean(cnn_taxon_comparison$ROC_AUC_change, na.rm = TRUE),
+    mean(cnn_taxon_comparison$PR_AUC_change, na.rm = TRUE)
+  ),
+  Median_change = c(
+    median(cnn_taxon_comparison$ROC_AUC_change, na.rm = TRUE),
+    median(cnn_taxon_comparison$PR_AUC_change, na.rm = TRUE)
+  ),
+  Improved = c(
+    sum(cnn_taxon_comparison$ROC_AUC_change > 0, na.rm = TRUE),
+    sum(cnn_taxon_comparison$PR_AUC_change > 0, na.rm = TRUE)
+  ),
+  Declined = c(
+    sum(cnn_taxon_comparison$ROC_AUC_change < 0, na.rm = TRUE),
+    sum(cnn_taxon_comparison$PR_AUC_change < 0, na.rm = TRUE)
+  ),
+  Unchanged = c(
+    sum(cnn_taxon_comparison$ROC_AUC_change == 0, na.rm = TRUE),
+    sum(cnn_taxon_comparison$PR_AUC_change == 0, na.rm = TRUE)
+  )
+)
+
+cnn_taxon_change_summary
+```
+
+Weighting is not useful for our purposes. Let's build off of the unweighted CNN which has been the best performing model thus far.
+
+We can try:
+1. Spatial feature extraction: The current CNN uses three convolutional layers followed by global average pooling. This compresses each 33 × 33 patch into a single feature vector. We could investigate whether preserving more spatial information improves predictions.
+2. Architecture depth and capacity: Test a deeper CNN or residual connections to improve feature extraction.
+3. Regularization: Experiment with dropout and weight decay to reduce overfitting.
+
+## Experiment 1: Spatial feature extraction
+
+We will try doing 3x3 adaptive average pooling. Because the flattened representation vector will have 1,152 features instead of 128, we need to modify the output layer.
+
+```{r}
+# Define CNN architecture with preserved spatial features
+cnn_model_spatial = nn_module(
+  "CNN_Spatial",
+  initialize = function(input_channels, output_size,
+                        dropout_rate = 0.3) {
+
+    self$conv1 = nn_conv2d(
+      in_channels = input_channels,
+      out_channels = 32,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn1 = nn_batch_norm2d(32)
+
+    self$conv2 = nn_conv2d(
+      in_channels = 32,
+      out_channels = 64,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn2 = nn_batch_norm2d(64)
+
+    self$conv3 = nn_conv2d(
+      in_channels = 64,
+      out_channels = 128,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn3 = nn_batch_norm2d(128)
+
+    self$relu = nn_relu()
+    self$pool = nn_adaptive_avg_pool2d(output_size = c(3, 3))
+    self$dropout = nn_dropout(p = dropout_rate)
+
+    self$output = nn_linear(128 * 3 * 3, output_size)
+    self$sigmoid = nn_sigmoid()
+  },
+
+  forward = function(x) {
+
+    x = self$conv1(x)
+    x = self$bn1(x)
+    x = self$relu(x)
+
+    x = self$conv2(x)
+    x = self$bn2(x)
+    x = self$relu(x)
+
+    x = self$conv3(x)
+    x = self$bn3(x)
+    x = self$relu(x)
+
+    x = self$pool(x)
+    x = torch_flatten(x, start_dim = 2)
+    x = self$dropout(x)
+
+    x = self$output(x)
+    x = self$sigmoid(x)
+
+    x
+  }
+)
+```
+
+```{r}
+# Instantiate spatial CNN
+model_spatial = cnn_model_spatial(
+  input_channels = cnn_preprocessing$n_channels,
+  output_size = ncol(cnn_fold_data[[1]]$Y_train)
+)
+
+# Display model architecture
+model_spatial
+
+# Calculate trainable parameters
+spatial_parameters = sum(
+  vapply(
+    model_spatial$parameters,
+    function(x) as.numeric(x$numel()),
+    numeric(1)
+  )
+)
+
+cat("Trainable parameters:", spatial_parameters, "\n")
+
+# Prepare a small input batch
+X_test = cnn_fold_data[[1]]$X_train[1:4, , , ]
+X_test = aperm(X_test, c(1, 4, 2, 3))
+X_test = torch_tensor(X_test, dtype = torch_float())
+
+# Test forward pass
+model_spatial$eval()
+
+with_no_grad({
+  test_predictions = model_spatial(X_test)
+})
+
+cat("Input dimensions:", paste(dim(X_test), collapse = " × "), "\n")
+cat("Output dimensions:", paste(dim(test_predictions), collapse = " × "), "\n")
+```
+Dimensions are correct.
+
+```{r}
+# Define spatial CNN training function
+train_cnn_spatial = function(fold_data, fold_number) {
+
+  # Extract fold data
+  X_train = fold_data$X_train
+  X_val = fold_data$X_val
+  Y_train = fold_data$Y_train
+  Y_val = fold_data$Y_val
+
+  # Convert input arrays to channels-first format
+  X_train = aperm(X_train, c(1, 4, 2, 3))
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert data to torch tensors
+  X_train = torch_tensor(X_train, dtype = torch_float())
+  X_val = torch_tensor(X_val, dtype = torch_float())
+  Y_train = torch_tensor(Y_train, dtype = torch_float())
+  Y_val = torch_tensor(Y_val, dtype = torch_float())
+
+  # Initialize model and optimizer
+  model = cnn_model_spatial(
+    input_channels = dim(X_train)[2],
+    output_size = dim(Y_train)[2],
+    dropout_rate = dropout_rate
+  )
+
+  optimizer = optimizer_function(model)
+
+  # Initialize training controls
+  best_val_loss = Inf
+  best_model_state = NULL
+  epochs_without_improvement = 0
+
+  # Initialize training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in seq_len(max_epochs)) {
+
+    model$train()
+
+    train_loss_total = 0
+    train_observations = 0
+
+    # Shuffle training observations
+    indices = sample(seq_len(dim(X_train)[1]))
+
+    # Mini-batch training
+    for (start in seq(1, length(indices), by = batch_size)) {
+
+      batch_indices = indices[
+        start:min(start + batch_size - 1, length(indices))
+      ]
+
+      x_batch = X_train[batch_indices, , , ]
+      y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(x_batch)
+      loss = loss_function(predictions, y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+
+      train_observations = train_observations +
+        length(batch_indices)
+    }
+
+    train_loss = train_loss_total / train_observations
+
+    # Calculate validation loss
+    model$eval()
+
+    val_loss_total = 0
+    val_observations = 0
+
+    with_no_grad({
+
+      for (start in seq(1, dim(X_val)[1], by = batch_size)) {
+
+        batch_indices = start:min(
+          start + batch_size - 1,
+          dim(X_val)[1]
+        )
+
+        x_batch = X_val[batch_indices, , , ]
+        y_batch = Y_val[batch_indices, ]
+
+        predictions = model(x_batch)
+        loss = loss_function(predictions, y_batch)
+
+        val_loss_total = val_loss_total +
+          loss$item() * length(batch_indices)
+
+        val_observations = val_observations +
+          length(batch_indices)
+      }
+    })
+
+    val_loss = val_loss_total / val_observations
+
+    # Record epoch history
+    history = bind_rows(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+      epochs_without_improvement = 0
+
+    } else {
+
+      epochs_without_improvement = epochs_without_improvement + 1
+    }
+
+    # Display progress
+    if (epoch %% 10 == 0 || epoch == 1) {
+      cat(
+        "Fold:", fold_number,
+        "| Epoch:", epoch,
+        "| Training loss:", round(train_loss, 4),
+        "| Validation loss:", round(val_loss, 4),
+        "\n"
+      )
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      cat(
+        "Early stopping at epoch", epoch,
+        "for fold", fold_number, "\n"
+      )
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  # Return trained model and history
+  list(
+    model = model,
+    history = history,
+    best_val_loss = best_val_loss,
+    best_epoch = history$epoch[which.min(history$val_loss)]
+  )
+}
+```
+
+Test spatial training on the first fold.
+
+```{r}
+# Test spatial CNN training function
+max_epochs_original = max_epochs
+max_epochs = 3
+
+set.seed(123)
+
+cnn_spatial_test = train_cnn_spatial(
+  fold_data = cnn_fold_data[[1]],
+  fold_number = 1
+)
+
+max_epochs = max_epochs_original
+
+# Inspect test results
+cnn_spatial_test$history
+```
+
+Does not look too promising given the early validation losses. But, for the sake of the experiment, let's continue.
+
+```{r}
+# Train spatial CNN across all five spatial folds
+set.seed(123)
+
+cnn_spatial_results = lapply(seq_along(cnn_fold_data), function(i) {
+
+  train_cnn_spatial(
+    fold_data = cnn_fold_data[[i]],
+    fold_number = i
+  )
+
+})
+```
+
+```{r}
+# Summarise spatial CNN training results
+cnn_spatial_fold_summary = data.frame(
+  Fold = seq_along(cnn_spatial_results),
+  Best_epoch = vapply(
+    cnn_spatial_results,
+    function(x) x$best_epoch,
+    numeric(1)
+  ),
+  Best_val_loss = vapply(
+    cnn_spatial_results,
+    function(x) x$best_val_loss,
+    numeric(1)
+  )
+)
+
+cnn_spatial_fold_summary
+```
+```{r}
+# Combine spatial CNN training histories
+cnn_spatial_history = bind_rows(
+  lapply(seq_along(cnn_spatial_results), function(i) {
+
+    history = cnn_spatial_results[[i]]$history
+    history$Fold = i
+    history
+
+  })
+)
+
+# Reshape training history for plotting
+cnn_spatial_history_long = cnn_spatial_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "Dataset",
+    values_to = "Loss"
+  )
+
+# Plot training and validation loss
+ggplot(
+  cnn_spatial_history_long,
+  aes(x = epoch, y = Loss, colour = Dataset)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  facet_wrap(~ Fold, scales = "free_y") +
+  labs(
+    title = "Spatial CNN: Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary Cross-Entropy Loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+Overfitting is a serious problem with the spatial feature extraction experiment. We will consider this experiment failed. We will continue with the original unweighted CNN as the baseline.
+
+## Experiment 2: Architecture depth and capacity
+
+The experiment will change the convolutional architecture while keeping:
+- The original 202 input channels and 147 outputs.
+- The 33×33 patches.
+- The 1×1 global average pooling.
+- Dropout at 0.3 and the existing optimizer/training settings.
+- The same five spatial folds and evaluation procedure.
+
+```{r}
+# Define residual convolutional block
+cnn_residual_block = nn_module(
+  "CNN_Residual_Block",
+
+  initialize = function(channels) {
+
+    self$conv1 = nn_conv2d(
+      in_channels = channels,
+      out_channels = channels,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn1 = nn_batch_norm2d(channels)
+
+    self$conv2 = nn_conv2d(
+      in_channels = channels,
+      out_channels = channels,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn2 = nn_batch_norm2d(channels)
+
+    self$relu = nn_relu()
+  },
+
+  forward = function(x) {
+
+    residual = x
+
+    x = self$conv1(x)
+    x = self$bn1(x)
+    x = self$relu(x)
+
+    x = self$conv2(x)
+    x = self$bn2(x)
+
+    x = x + residual
+    x = self$relu(x)
+
+    x
+  }
+)
+
+# Define residual CNN architecture
+cnn_model_residual = nn_module(
+  "CNN_Residual",
+
+  initialize = function(input_channels, output_size,
+                        dropout_rate = 0.3) {
+
+    self$stem = nn_conv2d(
+      in_channels = input_channels,
+      out_channels = 32,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$stem_bn = nn_batch_norm2d(32)
+
+    self$block1 = cnn_residual_block(32)
+    self$block2 = cnn_residual_block(32)
+    self$block3 = cnn_residual_block(32)
+
+    self$relu = nn_relu()
+    self$pool = nn_adaptive_avg_pool2d(output_size = c(1, 1))
+    self$dropout = nn_dropout(p = dropout_rate)
+
+    self$output = nn_linear(32, output_size)
+    self$sigmoid = nn_sigmoid()
+  },
+
+  forward = function(x) {
+
+    x = self$stem(x)
+    x = self$stem_bn(x)
+    x = self$relu(x)
+
+    x = self$block1(x)
+    x = self$block2(x)
+    x = self$block3(x)
+
+    x = self$pool(x)
+    x = torch_flatten(x, start_dim = 2)
+    x = self$dropout(x)
+
+    x = self$output(x)
+    x = self$sigmoid(x)
+
+    x
+  }
+)
+
+# Instantiate residual CNN
+cnn_residual_test = cnn_model_residual(
+  input_channels = cnn_preprocessing$n_channels,
+  output_size = ncol(cnn_fold_data[[1]]$Y_train),
+  dropout_rate = dropout_rate
+)
+
+# Count trainable parameters
+sum(
+  vapply(
+    cnn_residual_test$parameters,
+    function(x) x$numel(),
+    numeric(1)
+  )
+)
+
+# Test input and output dimensions
+test_input = torch_randn(
+  c(4, cnn_preprocessing$n_channels, 33, 33)
+)
+
+test_output = cnn_residual_test(test_input)
+
+test_output$size()
+```
+
+```{r}
+# Define residual CNN training function
+train_cnn_residual = function(fold_data, fold_number) {
+
+  # Extract fold data
+  X_train = fold_data$X_train
+  X_val = fold_data$X_val
+  Y_train = fold_data$Y_train
+  Y_val = fold_data$Y_val
+
+  # Convert input arrays to channels-first format
+  X_train = aperm(X_train, c(1, 4, 2, 3))
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert data to torch tensors
+  X_train = torch_tensor(X_train, dtype = torch_float())
+  X_val = torch_tensor(X_val, dtype = torch_float())
+  Y_train = torch_tensor(Y_train, dtype = torch_float())
+  Y_val = torch_tensor(Y_val, dtype = torch_float())
+
+  # Initialize model and optimizer
+  model = cnn_model_residual(
+    input_channels = dim(X_train)[2],
+    output_size = dim(Y_train)[2],
+    dropout_rate = dropout_rate
+  )
+
+  optimizer = optimizer_function(model)
+
+  # Initialize training controls
+  best_val_loss = Inf
+  best_model_state = NULL
+  epochs_without_improvement = 0
+
+  # Initialize training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in seq_len(max_epochs)) {
+
+    model$train()
+
+    train_loss_total = 0
+    train_observations = 0
+
+    # Shuffle training observations
+    indices = sample(seq_len(dim(X_train)[1]))
+
+    # Mini-batch training
+    for (start in seq(1, length(indices), by = batch_size)) {
+
+      batch_indices = indices[
+        start:min(start + batch_size - 1, length(indices))
+      ]
+
+      x_batch = X_train[batch_indices, , , ]
+      y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(x_batch)
+      loss = loss_function(predictions, y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+
+      train_observations = train_observations +
+        length(batch_indices)
+    }
+
+    train_loss = train_loss_total / train_observations
+
+    # Calculate validation loss
+    model$eval()
+
+    val_loss_total = 0
+    val_observations = 0
+
+    with_no_grad({
+
+      for (start in seq(1, dim(X_val)[1], by = batch_size)) {
+
+        batch_indices = start:min(
+          start + batch_size - 1,
+          dim(X_val)[1]
+        )
+
+        x_batch = X_val[batch_indices, , , ]
+        y_batch = Y_val[batch_indices, ]
+
+        predictions = model(x_batch)
+        loss = loss_function(predictions, y_batch)
+
+        val_loss_total = val_loss_total +
+          loss$item() * length(batch_indices)
+
+        val_observations = val_observations +
+          length(batch_indices)
+      }
+    })
+
+    val_loss = val_loss_total / val_observations
+
+    # Record epoch history
+    history = bind_rows(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+      epochs_without_improvement = 0
+
+    } else {
+
+      epochs_without_improvement = epochs_without_improvement + 1
+    }
+
+    # Display progress
+    if (epoch %% 10 == 0 || epoch == 1) {
+      cat(
+        "Fold:", fold_number,
+        "| Epoch:", epoch,
+        "| Training loss:", round(train_loss, 4),
+        "| Validation loss:", round(val_loss, 4),
+        "\n"
+      )
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      cat(
+        "Early stopping at epoch", epoch,
+        "for fold", fold_number, "\n"
+      )
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  # Return trained model and history
+  list(
+    model = model,
+    history = history,
+    best_val_loss = best_val_loss,
+    best_epoch = history$epoch[which.min(history$val_loss)]
+  )
+}
+```
+
+Train on first fold as a test.
+```{r}
+# Temporarily reduce training duration for testing
+test_max_epochs = max_epochs
+test_patience = patience
+
+max_epochs = 3
+patience = 3
+
+test_cnn_residual = train_cnn_residual(
+  fold_data = cnn_fold_data[[1]],
+  fold_number = 1
+)
+
+# Restore original training controls
+max_epochs = test_max_epochs
+patience = test_patience
+
+# Inspect test results
+test_cnn_residual$history
+test_cnn_residual$best_val_loss
+test_cnn_residual$best_epoch
+```
+
+This looks more promising.
+
+Run on all five folds.
+
+```{r}
+# Train residual CNN across all five spatial folds
+set.seed(123)
+
+cnn_residual_results = lapply(seq_along(cnn_fold_data), function(i) {
+
+  train_cnn_residual(
+    fold_data = cnn_fold_data[[i]],
+    fold_number = i
+  )
+
+})
+```
+```{r}
+# Summarise residual CNN training results
+cnn_residual_fold_summary = data.frame(
+  Fold = seq_along(cnn_residual_results),
+  Best_epoch = vapply(
+    cnn_residual_results,
+    function(x) x$best_epoch,
+    numeric(1)
+  ),
+  Best_val_loss = vapply(
+    cnn_residual_results,
+    function(x) x$best_val_loss,
+    numeric(1)
+  )
+)
+
+cnn_residual_fold_summary
+
+# Calculate mean training results
+colMeans(
+  cnn_residual_fold_summary[, c("Best_epoch", "Best_val_loss")]
+)
+
+# Combine residual CNN training histories
+cnn_residual_history = bind_rows(
+  lapply(seq_along(cnn_residual_results), function(i) {
+
+    history = cnn_residual_results[[i]]$history
+    history$Fold = i
+    history
+
+  })
+)
+
+# Reshape training history for plotting
+cnn_residual_history_long = cnn_residual_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "Dataset",
+    values_to = "Loss"
+  )
+
+# Plot training and validation losses
+ggplot(
+  cnn_residual_history_long,
+  aes(x = epoch, y = Loss, colour = Dataset)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  facet_wrap(~ Fold, scales = "free_y") +
+  labs(
+    title = "Residual CNN: Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary Cross-Entropy Loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Initialize residual CNN out-of-fold predictions
+cnn_residual_oof_predictions = matrix(
+  NA_real_,
+  nrow = nrow(cnn_Y),
+  ncol = ncol(cnn_Y),
+  dimnames = dimnames(cnn_Y)
+)
+
+# Generate out-of-fold predictions
+for (i in seq_along(cnn_residual_results)) {
+
+  # Extract validation inputs
+  X_val = cnn_fold_data[[i]]$X_val
+
+  # Convert to channels-first format
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert to torch tensor
+  X_val = torch_tensor(X_val, dtype = torch_float())
+
+  # Predict using the trained fold model
+  cnn_residual_results[[i]]$model$eval()
+
+  with_no_grad({
+
+    predictions = cnn_residual_results[[i]]$model(X_val)
+    predictions = as.array(predictions)
+
+  })
+
+  # Identify original validation sample positions
+  val_indices = which(sample_folds$fold == i)
+
+  # Store predictions
+  cnn_residual_oof_predictions[val_indices, ] = predictions
+}
+
+# Check prediction dimensions and values
+dim(cnn_residual_oof_predictions)
+sum(is.na(cnn_residual_oof_predictions))
+sum(!is.finite(cnn_residual_oof_predictions))
+range(cnn_residual_oof_predictions)
+
+all(
+  cnn_residual_oof_predictions >= 0 &
+    cnn_residual_oof_predictions <= 1
+)
+```
+
+```{r}
+# Initialize residual CNN performance metrics
+cnn_residual_roc_auc = rep(NA_real_, ncol(cnn_Y))
+cnn_residual_pr_auc = rep(NA_real_, ncol(cnn_Y))
+
+# Calculate performance for each taxon
+for (j in seq_len(ncol(cnn_Y))) {
+
+  observed = cnn_Y[, j]
+  predicted = cnn_residual_oof_predictions[, j]
+
+  if (length(unique(observed)) == 2) {
+
+    roc_result = roc(
+      response = observed,
+      predictor = predicted,
+      quiet = TRUE
+    )
+
+    cnn_residual_roc_auc[j] = as.numeric(auc(roc_result))
+  }
+
+  if (sum(observed == 1) > 0 && sum(observed == 0) > 0) {
+
+    pr_result = pr.curve(
+      scores.class0 = predicted[observed == 1],
+      scores.class1 = predicted[observed == 0],
+      curve = FALSE
+    )
+
+    cnn_residual_pr_auc[j] = pr_result$auc.integral
+  }
+}
+
+# Assemble residual CNN taxon metrics
+cnn_residual_taxon_metrics = data.frame(
+  VT_ID = colnames(cnn_Y),
+  ROC_AUC = cnn_residual_roc_auc,
+  PR_AUC = cnn_residual_pr_auc,
+  Prevalence = colMeans(cnn_Y)
+)
+
+# Summarise residual CNN performance
+cnn_residual_metric_summary = data.frame(
+  Metric = c("ROC_AUC", "PR_AUC"),
+  Mean = c(
+    mean(cnn_residual_roc_auc, na.rm = TRUE),
+    mean(cnn_residual_pr_auc, na.rm = TRUE)
+  ),
+  Median = c(
+    median(cnn_residual_roc_auc, na.rm = TRUE),
+    median(cnn_residual_pr_auc, na.rm = TRUE)
+  ),
+  SD = c(
+    sd(cnn_residual_roc_auc, na.rm = TRUE),
+    sd(cnn_residual_pr_auc, na.rm = TRUE)
+  )
+)
+
+cnn_residual_metric_summary
+```
+
+```{r}
+# Compare residual CNN against original CNN
+cnn_residual_comparison = data.frame(
+  VT_ID = cnn_residual_taxon_metrics$VT_ID,
+  Baseline_ROC_AUC = cnn_taxon_metrics$ROC_AUC,
+  Residual_ROC_AUC = cnn_residual_taxon_metrics$ROC_AUC,
+  Baseline_PR_AUC = cnn_taxon_metrics$PR_AUC,
+  Residual_PR_AUC = cnn_residual_taxon_metrics$PR_AUC
+)
+
+# Calculate per-taxon performance changes
+cnn_residual_comparison$ROC_AUC_change =
+  cnn_residual_comparison$Residual_ROC_AUC -
+  cnn_residual_comparison$Baseline_ROC_AUC
+
+cnn_residual_comparison$PR_AUC_change =
+  cnn_residual_comparison$Residual_PR_AUC -
+  cnn_residual_comparison$Baseline_PR_AUC
+
+# Summarise performance changes
+data.frame(
+  Metric = c("ROC_AUC", "PR_AUC"),
+  Mean_change = c(
+    mean(cnn_residual_comparison$ROC_AUC_change, na.rm = TRUE),
+    mean(cnn_residual_comparison$PR_AUC_change, na.rm = TRUE)
+  ),
+  Median_change = c(
+    median(cnn_residual_comparison$ROC_AUC_change, na.rm = TRUE),
+    median(cnn_residual_comparison$PR_AUC_change, na.rm = TRUE)
+  ),
+  Improved = c(
+    sum(cnn_residual_comparison$ROC_AUC_change > 0, na.rm = TRUE),
+    sum(cnn_residual_comparison$PR_AUC_change > 0, na.rm = TRUE)
+  ),
+  Declined = c(
+    sum(cnn_residual_comparison$ROC_AUC_change < 0, na.rm = TRUE),
+    sum(cnn_residual_comparison$PR_AUC_change < 0, na.rm = TRUE)
+  )
+)
+```
+
+Original, unweighted CNN still works best. Let's continue using that as the baseline.
+
+## Experiment 3.1: Regularization, drop-out
+
+```{r}
+# Experiment 3.1: Dropout regularization
+dropout_rate_exp3_1 = 0.5
+
+# Retain baseline weight decay
+weight_decay_exp3_1 = 0.0001
+```
+
+```{r}
+# Define CNN model for Experiment 3.1
+cnn_model_dropout = nn_module(
+  "CNN_Dropout",
+  initialize = function(input_channels, output_size,
+                        dropout_rate = dropout_rate_exp3_1) {
+
+    self$conv1 = nn_conv2d(
+      in_channels = input_channels,
+      out_channels = 32,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn1 = nn_batch_norm2d(32)
+
+    self$conv2 = nn_conv2d(
+      in_channels = 32,
+      out_channels = 64,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn2 = nn_batch_norm2d(64)
+
+    self$conv3 = nn_conv2d(
+      in_channels = 64,
+      out_channels = 128,
+      kernel_size = 3,
+      padding = 1
+    )
+
+    self$bn3 = nn_batch_norm2d(128)
+
+    self$relu = nn_relu()
+    self$pool = nn_adaptive_avg_pool2d(output_size = c(1, 1))
+    self$dropout = nn_dropout(p = dropout_rate)
+
+    self$output = nn_linear(128, output_size)
+    self$sigmoid = nn_sigmoid()
+  },
+
+  forward = function(x) {
+
+    x = self$conv1(x)
+    x = self$bn1(x)
+    x = self$relu(x)
+
+    x = self$conv2(x)
+    x = self$bn2(x)
+    x = self$relu(x)
+
+    x = self$conv3(x)
+    x = self$bn3(x)
+    x = self$relu(x)
+
+    x = self$pool(x)
+    x = torch_flatten(x, start_dim = 2)
+    x = self$dropout(x)
+
+    x = self$output(x)
+    x = self$sigmoid(x)
+
+    x
+  }
+)
+```
+
+```{r}
+# Instantiate dropout CNN
+cnn_dropout_test = cnn_model_dropout(
+  input_channels = cnn_preprocessing$n_channels,
+  output_size = ncol(cnn_Y)
+)
+
+# Check trainable parameters
+sum(
+  vapply(
+    cnn_dropout_test$parameters,
+    function(x) as.numeric(x$numel()),
+    numeric(1)
+  )
+)
+```
+
+```{r}
+# Train dropout CNN for one spatial fold
+train_cnn_dropout = function(fold_data, fold_number) {
+
+  # Extract fold data
+  X_train = fold_data$X_train
+  X_val = fold_data$X_val
+  Y_train = fold_data$Y_train
+  Y_val = fold_data$Y_val
+
+  # Convert input arrays to channels-first format
+  X_train = aperm(X_train, c(1, 4, 2, 3))
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert data to torch tensors
+  X_train = torch_tensor(X_train, dtype = torch_float())
+  X_val = torch_tensor(X_val, dtype = torch_float())
+  Y_train = torch_tensor(Y_train, dtype = torch_float())
+  Y_val = torch_tensor(Y_val, dtype = torch_float())
+
+  # Initialize model and optimizer
+  model = cnn_model_dropout(
+    input_channels = dim(X_train)[2],
+    output_size = dim(Y_train)[2],
+    dropout_rate = dropout_rate_exp3_1
+  )
+
+  optimizer = optim_adam(
+    model$parameters,
+    lr = learning_rate,
+    weight_decay = weight_decay_exp3_1
+  )
+
+  # Initialize training controls
+  best_val_loss = Inf
+  best_model_state = NULL
+  epochs_without_improvement = 0
+
+  # Initialize training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in seq_len(max_epochs)) {
+
+    model$train()
+
+    train_loss_total = 0
+    train_observations = 0
+
+    # Shuffle training observations
+    indices = sample(seq_len(dim(X_train)[1]))
+
+    # Mini-batch training
+    for (start in seq(1, length(indices), by = batch_size)) {
+
+      batch_indices = indices[
+        start:min(start + batch_size - 1, length(indices))
+      ]
+
+      x_batch = X_train[batch_indices, , , ]
+      y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(x_batch)
+      loss = loss_function(predictions, y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+
+      train_observations = train_observations +
+        length(batch_indices)
+    }
+
+    train_loss = train_loss_total / train_observations
+
+    # Calculate validation loss
+    model$eval()
+
+    val_loss_total = 0
+    val_observations = 0
+
+    with_no_grad({
+
+      for (start in seq(1, dim(X_val)[1], by = batch_size)) {
+
+        batch_indices = start:min(
+          start + batch_size - 1,
+          dim(X_val)[1]
+        )
+
+        x_batch = X_val[batch_indices, , , ]
+        y_batch = Y_val[batch_indices, ]
+
+        predictions = model(x_batch)
+        loss = loss_function(predictions, y_batch)
+
+        val_loss_total = val_loss_total +
+          loss$item() * length(batch_indices)
+
+        val_observations = val_observations +
+          length(batch_indices)
+      }
+    })
+
+    val_loss = val_loss_total / val_observations
+
+    # Record epoch history
+    history = bind_rows(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+      epochs_without_improvement = 0
+
+    } else {
+
+      epochs_without_improvement = epochs_without_improvement + 1
+    }
+
+    # Display progress
+    if (epoch %% 10 == 0 || epoch == 1) {
+      cat(
+        "Fold:", fold_number,
+        "| Epoch:", epoch,
+        "| Training loss:", round(train_loss, 4),
+        "| Validation loss:", round(val_loss, 4),
+        "\n"
+      )
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      cat(
+        "Early stopping at epoch", epoch,
+        "for fold", fold_number, "\n"
+      )
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  # Return trained model and history
+  list(
+    model = model,
+    history = history,
+    best_val_loss = best_val_loss,
+    best_epoch = history$epoch[which.min(history$val_loss)]
+  )
+}
+```
+
+```{r}
+# Train dropout CNN across all five spatial folds
+set.seed(123)
+
+cnn_dropout_results = lapply(seq_along(cnn_fold_data), function(i) {
+
+  train_cnn_dropout(
+    fold_data = cnn_fold_data[[i]],
+    fold_number = i
+  )
+
+})
+```
+
+```{r}
+# Summarise dropout CNN training results
+cnn_dropout_fold_summary = data.frame(
+  Fold = seq_along(cnn_dropout_results),
+  Best_epoch = vapply(
+    cnn_dropout_results,
+    function(x) x$best_epoch,
+    numeric(1)
+  ),
+  Best_val_loss = vapply(
+    cnn_dropout_results,
+    function(x) x$best_val_loss,
+    numeric(1)
+  )
+)
+
+cnn_dropout_fold_summary
+
+# Calculate mean training results
+colMeans(
+  cnn_dropout_fold_summary[, c("Best_epoch", "Best_val_loss")]
+)
+```
+
+```{r}
+# Combine dropout CNN training histories
+cnn_dropout_history = bind_rows(
+  lapply(seq_along(cnn_dropout_results), function(i) {
+
+    history = cnn_dropout_results[[i]]$history
+    history$Fold = i
+    history
+
+  })
+)
+
+# Reshape training history for plotting
+cnn_dropout_history_long = cnn_dropout_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "Dataset",
+    values_to = "Loss"
+  )
+
+# Plot training and validation losses
+ggplot(
+  cnn_dropout_history_long,
+  aes(x = epoch, y = Loss, colour = Dataset)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  facet_wrap(~ Fold, scales = "free_y") +
+  labs(
+    title = "Dropout CNN: Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary Cross-Entropy Loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Initialize dropout CNN out-of-fold prediction matrix
+cnn_dropout_oof_predictions = matrix(
+  NA_real_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(cnn_Y),
+  dimnames = list(
+    sample_folds$sample_number,
+    colnames(cnn_Y)
+  )
+)
+
+# Generate predictions for each validation fold
+for (i in seq_along(cnn_dropout_results)) {
+
+  # Identify validation samples
+  val_indices = which(sample_folds$fold == i)
+
+  # Extract validation data
+  X_val = cnn_fold_data[[i]]$X_val
+
+  # Convert input to channels-first format
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert to torch tensor
+  X_val = torch_tensor(X_val, dtype = torch_float())
+
+  # Generate predictions
+  cnn_dropout_results[[i]]$model$eval()
+
+  predictions = with_no_grad({
+    cnn_dropout_results[[i]]$model(X_val)
+  })
+
+  # Store predictions
+  cnn_dropout_oof_predictions[val_indices, ] =
+    as.array(predictions)
+}
+
+# Check prediction matrix
+dim(cnn_dropout_oof_predictions)
+
+sum(is.na(cnn_dropout_oof_predictions))
+
+sum(!is.finite(cnn_dropout_oof_predictions))
+
+range(cnn_dropout_oof_predictions, na.rm = TRUE)
+
+all(
+  cnn_dropout_oof_predictions >= 0 &
+  cnn_dropout_oof_predictions <= 1
+)
+```
+
+```{r}
+# Calculate dropout CNN performance metrics
+cnn_dropout_taxon_metrics = data.frame(
+  VT_ID = colnames(cnn_Y),
+  ROC_AUC = NA_real_,
+  PR_AUC = NA_real_
+)
+
+for (i in seq_len(ncol(cnn_Y))) {
+
+  observed = cnn_Y[, i]
+  predicted = cnn_dropout_oof_predictions[, i]
+
+  # Calculate ROC-AUC
+  roc_result = roc(
+    response = observed,
+    predictor = predicted,
+    quiet = TRUE
+  )
+
+  cnn_dropout_taxon_metrics$ROC_AUC[i] =
+    as.numeric(auc(roc_result))
+
+  # Calculate PR-AUC
+  pr_result = pr.curve(
+    scores.class0 = predicted[observed == 1],
+    scores.class1 = predicted[observed == 0],
+    curve = FALSE
+  )
+
+  cnn_dropout_taxon_metrics$PR_AUC[i] =
+    pr_result$auc.integral
+}
+
+# Summarise dropout CNN performance
+cnn_dropout_performance_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean = c(
+    mean(cnn_dropout_taxon_metrics$ROC_AUC),
+    mean(cnn_dropout_taxon_metrics$PR_AUC)
+  ),
+  Median = c(
+    median(cnn_dropout_taxon_metrics$ROC_AUC),
+    median(cnn_dropout_taxon_metrics$PR_AUC)
+  ),
+  SD = c(
+    sd(cnn_dropout_taxon_metrics$ROC_AUC),
+    sd(cnn_dropout_taxon_metrics$PR_AUC)
+  )
+)
+
+cnn_dropout_performance_summary
+```
+
+```{r}
+# Compare dropout CNN against original CNN
+cnn_dropout_comparison = data.frame(
+  VT_ID = cnn_taxon_metrics$VT_ID,
+  ROC_AUC_baseline = cnn_taxon_metrics$ROC_AUC,
+  ROC_AUC_dropout = cnn_dropout_taxon_metrics$ROC_AUC,
+  PR_AUC_baseline = cnn_taxon_metrics$PR_AUC,
+  PR_AUC_dropout = cnn_dropout_taxon_metrics$PR_AUC
+)
+
+# Calculate per-taxon changes
+cnn_dropout_comparison$ROC_AUC_change =
+  cnn_dropout_comparison$ROC_AUC_dropout -
+  cnn_dropout_comparison$ROC_AUC_baseline
+
+cnn_dropout_comparison$PR_AUC_change =
+  cnn_dropout_comparison$PR_AUC_dropout -
+  cnn_dropout_comparison$PR_AUC_baseline
+
+# Summarise changes
+data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean_change = c(
+    mean(cnn_dropout_comparison$ROC_AUC_change),
+    mean(cnn_dropout_comparison$PR_AUC_change)
+  ),
+  Median_change = c(
+    median(cnn_dropout_comparison$ROC_AUC_change),
+    median(cnn_dropout_comparison$PR_AUC_change)
+  ),
+  Improved_taxa = c(
+    sum(cnn_dropout_comparison$ROC_AUC_change > 0),
+    sum(cnn_dropout_comparison$PR_AUC_change > 0)
+  ),
+  Declined_taxa = c(
+    sum(cnn_dropout_comparison$ROC_AUC_change < 0),
+    sum(cnn_dropout_comparison$PR_AUC_change < 0)
+  ),
+  Unchanged_taxa = c(
+    sum(cnn_dropout_comparison$ROC_AUC_change == 0),
+    sum(cnn_dropout_comparison$PR_AUC_change == 0)
+  )
+)
+```
+Almost identical to lower drop-out of 0.3. Let's keep the original CNN as the baseline.
+
+## Experiment 3.2: Increase weight decay to 0.001 from 0.0001
+
+```{r}
+# Experiment 3.2: Increased weight decay
+dropout_rate_exp3_2 = 0.3
+weight_decay_exp3_2 = 0.001
+
+# Confirm experiment settings
+dropout_rate_exp3_2
+weight_decay_exp3_2
+```
+
+```{r}
+# Define CNN training function for Experiment 3.2
+train_cnn_weight_decay = function(fold_data, fold_number) {
+
+  # Extract fold data
+  X_train = fold_data$X_train
+  X_val = fold_data$X_val
+  Y_train = fold_data$Y_train
+  Y_val = fold_data$Y_val
+
+  # Convert input arrays to channels-first format
+  X_train = aperm(X_train, c(1, 4, 2, 3))
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert data to torch tensors
+  X_train = torch_tensor(X_train, dtype = torch_float())
+  X_val = torch_tensor(X_val, dtype = torch_float())
+  Y_train = torch_tensor(Y_train, dtype = torch_float())
+  Y_val = torch_tensor(Y_val, dtype = torch_float())
+
+  # Initialize model and optimizer
+  model = cnn_model(
+    input_channels = dim(X_train)[2],
+    output_size = dim(Y_train)[2],
+    dropout_rate = dropout_rate_exp3_2
+  )
+
+  optimizer = optim_adam(
+    model$parameters,
+    lr = learning_rate,
+    weight_decay = weight_decay_exp3_2
+  )
+
+  # Initialize training controls
+  best_val_loss = Inf
+  best_model_state = NULL
+  epochs_without_improvement = 0
+
+  # Initialize training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in seq_len(max_epochs)) {
+
+    model$train()
+
+    train_loss_total = 0
+    train_observations = 0
+
+    # Shuffle training observations
+    indices = sample(seq_len(dim(X_train)[1]))
+
+    # Mini-batch training
+    for (start in seq(1, length(indices), by = batch_size)) {
+
+      batch_indices = indices[
+        start:min(start + batch_size - 1, length(indices))
+      ]
+
+      x_batch = X_train[batch_indices, , , ]
+      y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(x_batch)
+      loss = loss_function(predictions, y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+
+      train_observations = train_observations +
+        length(batch_indices)
+    }
+
+    train_loss = train_loss_total / train_observations
+
+    # Calculate validation loss
+    model$eval()
+
+    val_loss_total = 0
+    val_observations = 0
+
+    with_no_grad({
+
+      for (start in seq(1, dim(X_val)[1], by = batch_size)) {
+
+        batch_indices = start:min(
+          start + batch_size - 1,
+          dim(X_val)[1]
+        )
+
+        x_batch = X_val[batch_indices, , , ]
+        y_batch = Y_val[batch_indices, ]
+
+        predictions = model(x_batch)
+        loss = loss_function(predictions, y_batch)
+
+        val_loss_total = val_loss_total +
+          loss$item() * length(batch_indices)
+
+        val_observations = val_observations +
+          length(batch_indices)
+      }
+    })
+
+    val_loss = val_loss_total / val_observations
+
+    # Record epoch history
+    history = bind_rows(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+      epochs_without_improvement = 0
+
+    } else {
+
+      epochs_without_improvement = epochs_without_improvement + 1
+    }
+
+    # Display progress
+    if (epoch %% 10 == 0 || epoch == 1) {
+      cat(
+        "Fold:", fold_number,
+        "| Epoch:", epoch,
+        "| Training loss:", round(train_loss, 4),
+        "| Validation loss:", round(val_loss, 4),
+        "\n"
+      )
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      cat(
+        "Early stopping at epoch", epoch,
+        "for fold", fold_number, "\n"
+      )
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  # Return trained model and history
+  list(
+    model = model,
+    history = history,
+    best_val_loss = best_val_loss,
+    best_epoch = history$epoch[which.min(history$val_loss)]
+  )
+}
+```
+
+```{r}
+# Train weight decay CNN across all five spatial folds
+set.seed(123)
+
+cnn_weight_decay_results = lapply(
+  seq_along(cnn_fold_data),
+  function(i) {
+
+    train_cnn_weight_decay(
+      fold_data = cnn_fold_data[[i]],
+      fold_number = i
+    )
+
+  }
+)
+```
+
+```{r}
+# Summarise weight decay CNN training results
+cnn_weight_decay_fold_summary = data.frame(
+  Fold = seq_along(cnn_weight_decay_results),
+  Best_epoch = vapply(
+    cnn_weight_decay_results,
+    function(x) x$best_epoch,
+    numeric(1)
+  ),
+  Best_val_loss = vapply(
+    cnn_weight_decay_results,
+    function(x) x$best_val_loss,
+    numeric(1)
+  )
+)
+
+cnn_weight_decay_fold_summary
+
+# Calculate mean training results
+colMeans(
+  cnn_weight_decay_fold_summary[
+    , c("Best_epoch", "Best_val_loss")
+  ]
+)
+```
+
+Plot training and validation loss.
+
+```{r}
+# Combine weight decay CNN training histories
+cnn_weight_decay_history = bind_rows(
+  lapply(seq_along(cnn_weight_decay_results), function(i) {
+
+    history = cnn_weight_decay_results[[i]]$history
+    history$Fold = i
+    history
+
+  })
+)
+
+# Reshape training history for plotting
+cnn_weight_decay_history_long = cnn_weight_decay_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "Dataset",
+    values_to = "Loss"
+  )
+
+# Plot training and validation losses
+ggplot(
+  cnn_weight_decay_history_long,
+  aes(x = epoch, y = Loss, colour = Dataset)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  facet_wrap(~ Fold, scales = "free_y") +
+  labs(
+    title = "Weight Decay CNN: Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary Cross-Entropy Loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+Overfitting does not seem like a severe problem.
+
+```{r}
+# Initialize weight decay CNN out-of-fold prediction matrix
+cnn_weight_decay_oof_predictions = matrix(
+  NA_real_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(cnn_Y),
+  dimnames = list(
+    sample_folds$sample_number,
+    colnames(cnn_Y)
+  )
+)
+
+# Generate predictions for each validation fold
+for (i in seq_along(cnn_weight_decay_results)) {
+
+  # Identify validation samples
+  val_indices = which(sample_folds$fold == i)
+
+  # Extract validation data
+  X_val = cnn_fold_data[[i]]$X_val
+
+  # Convert input to channels-first format
+  X_val = aperm(X_val, c(1, 4, 2, 3))
+
+  # Convert to torch tensor
+  X_val = torch_tensor(X_val, dtype = torch_float())
+
+  # Generate predictions
+  cnn_weight_decay_results[[i]]$model$eval()
+
+  predictions = with_no_grad({
+    cnn_weight_decay_results[[i]]$model(X_val)
+  })
+
+  # Store predictions
+  cnn_weight_decay_oof_predictions[val_indices, ] =
+    as.array(predictions)
+}
+
+# Check prediction matrix
+dim(cnn_weight_decay_oof_predictions)
+
+sum(is.na(cnn_weight_decay_oof_predictions))
+
+sum(!is.finite(cnn_weight_decay_oof_predictions))
+
+range(cnn_weight_decay_oof_predictions, na.rm = TRUE)
+
+all(
+  cnn_weight_decay_oof_predictions >= 0 &
+  cnn_weight_decay_oof_predictions <= 1
+)
+```
+
+Dimensions are correct and predictions are within bounds.
+
+```{r}
+# Calculate weight decay CNN performance metrics
+cnn_weight_decay_taxon_metrics = data.frame(
+  VT_ID = colnames(cnn_Y),
+  ROC_AUC = NA_real_,
+  PR_AUC = NA_real_
+)
+
+for (i in seq_len(ncol(cnn_Y))) {
+
+  observed = cnn_Y[, i]
+  predicted = cnn_weight_decay_oof_predictions[, i]
+
+  # Calculate ROC-AUC
+  roc_result = roc(
+    response = observed,
+    predictor = predicted,
+    quiet = TRUE
+  )
+
+  cnn_weight_decay_taxon_metrics$ROC_AUC[i] =
+    as.numeric(auc(roc_result))
+
+  # Calculate PR-AUC
+  pr_result = pr.curve(
+    scores.class0 = predicted[observed == 1],
+    scores.class1 = predicted[observed == 0],
+    curve = FALSE
+  )
+
+  cnn_weight_decay_taxon_metrics$PR_AUC[i] =
+    pr_result$auc.integral
+}
+
+# Summarise weight decay CNN performance
+cnn_weight_decay_performance_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean = c(
+    mean(cnn_weight_decay_taxon_metrics$ROC_AUC),
+    mean(cnn_weight_decay_taxon_metrics$PR_AUC)
+  ),
+  Median = c(
+    median(cnn_weight_decay_taxon_metrics$ROC_AUC),
+    median(cnn_weight_decay_taxon_metrics$PR_AUC)
+  ),
+  SD = c(
+    sd(cnn_weight_decay_taxon_metrics$ROC_AUC),
+    sd(cnn_weight_decay_taxon_metrics$PR_AUC)
+  )
+)
+
+cnn_weight_decay_performance_summary
+```
+
+This model works substantially better.
+
+```{r}
+# Compare weight decay CNN against original CNN
+cnn_weight_decay_comparison = data.frame(
+  VT_ID = cnn_taxon_metrics$VT_ID,
+  ROC_AUC_baseline = cnn_taxon_metrics$ROC_AUC,
+  ROC_AUC_weight_decay = cnn_weight_decay_taxon_metrics$ROC_AUC,
+  PR_AUC_baseline = cnn_taxon_metrics$PR_AUC,
+  PR_AUC_weight_decay = cnn_weight_decay_taxon_metrics$PR_AUC
+)
+
+# Calculate per-taxon changes
+cnn_weight_decay_comparison$ROC_AUC_change =
+  cnn_weight_decay_comparison$ROC_AUC_weight_decay -
+  cnn_weight_decay_comparison$ROC_AUC_baseline
+
+cnn_weight_decay_comparison$PR_AUC_change =
+  cnn_weight_decay_comparison$PR_AUC_weight_decay -
+  cnn_weight_decay_comparison$PR_AUC_baseline
+
+# Summarise per-taxon changes
+cnn_weight_decay_change_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean_change = c(
+    mean(cnn_weight_decay_comparison$ROC_AUC_change),
+    mean(cnn_weight_decay_comparison$PR_AUC_change)
+  ),
+  Median_change = c(
+    median(cnn_weight_decay_comparison$ROC_AUC_change),
+    median(cnn_weight_decay_comparison$PR_AUC_change)
+  ),
+  Improved_taxa = c(
+    sum(cnn_weight_decay_comparison$ROC_AUC_change > 0),
+    sum(cnn_weight_decay_comparison$PR_AUC_change > 0)
+  ),
+  Declined_taxa = c(
+    sum(cnn_weight_decay_comparison$ROC_AUC_change < 0),
+    sum(cnn_weight_decay_comparison$PR_AUC_change < 0)
+  ),
+  Unchanged_taxa = c(
+    sum(cnn_weight_decay_comparison$ROC_AUC_change == 0),
+    sum(cnn_weight_decay_comparison$PR_AUC_change == 0)
+  )
+)
+
+cnn_weight_decay_change_summary
+```
+More taxa have improved predictions.
+
+```{r}
+# Verify taxon alignment
+all(
+  cnn_taxon_metrics$VT_ID ==
+  cnn_weight_decay_taxon_metrics$VT_ID
+)
+
+# Recalculate aggregate metrics directly from per-taxon results
+data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+
+  Baseline_mean = c(
+    mean(cnn_taxon_metrics$ROC_AUC),
+    mean(cnn_taxon_metrics$PR_AUC)
+  ),
+
+  Weight_decay_mean = c(
+    mean(cnn_weight_decay_taxon_metrics$ROC_AUC),
+    mean(cnn_weight_decay_taxon_metrics$PR_AUC)
+  ),
+
+  Aggregate_mean_change = c(
+    mean(cnn_weight_decay_taxon_metrics$ROC_AUC) -
+      mean(cnn_taxon_metrics$ROC_AUC),
+
+    mean(cnn_weight_decay_taxon_metrics$PR_AUC) -
+      mean(cnn_taxon_metrics$PR_AUC)
+  ),
+
+  Per_taxon_mean_change = c(
+    mean(cnn_weight_decay_comparison$ROC_AUC_change),
+    mean(cnn_weight_decay_comparison$PR_AUC_change)
+  )
+)
+```
+
+Aggregate and per taxon improvements now agree.
+
+```{r}
+# Plot distribution of ROC-AUC across taxa
+cnn_roc_auc_distribution = ggplot(
+  cnn_weight_decay_taxon_metrics,
+  aes(x = ROC_AUC)
+) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    bins = 20,
+    colour = "black",
+    fill = "grey75"
+  ) +
+  geom_density(
+    linewidth = 1
+  ) +
+  geom_vline(
+    xintercept = mean(cnn_weight_decay_taxon_metrics$ROC_AUC),
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    xintercept = median(cnn_weight_decay_taxon_metrics$ROC_AUC),
+    linetype = "dotted",
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "Distribution of Taxon ROC-AUC",
+    subtitle = "CNN baseline: dropout 0.3, weight decay 0.001",
+    x = "ROC-AUC",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+cnn_roc_auc_distribution
+
+# Save ROC-AUC distribution plot
+ggsave(
+  filename = "../processed_data/CNN_weight_decay_ROC_AUC_distribution.png",
+  plot = cnn_roc_auc_distribution,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+The summary here is that this new model with weight decay of 0.001 and drop-out of 0.3 is a good starting point to now play with feature engineering of some of the categorical values. It is not infeasible to convert some of the categorical values into continuous distance metrics since we know a priori that some categories are more similar to each other than all other categories. Additionally, we will include phylogenetic distance between taxa as a covariate in the model because it may be that more closely-related taxa have similar niche requirements and can inform habitat suitability of the other taxa. We will also include distance to oceanic coastline which may be important if coastal AMF communities are really different.
+
+## 7. Save trained models, predictions, and evaluation results.
+
+```{r}
+# Save complete R environment
+save.image(
+  file = "../processed_data/CNN_weight_decay_baseline_environment.RData"
+)
+```
+

@@ -66,7 +66,7 @@ for (fold in 1:5) {
   )
 }
 ```
-## Define MLP architecture
+## 2. Define MLP architecture
 
 Set-up computational environment.
 ```{r}
@@ -135,3 +135,1171 @@ mlp_model = nn_module(
 )
 ```
 
+Let's test the model architecture with just the first fold and a short forward pass.
+
+```{r}
+# Initialize a test model
+test_model = mlp_model(
+  input_size = ncol(mlp_fold_data[[1]]$X_train),
+  output_size = ncol(mlp_fold_data[[1]]$Y_train)
+)
+
+test_model$to(device = device)
+
+# Create a test input
+test_input = torch_randn(
+  c(4, ncol(mlp_fold_data[[1]]$X_train)),
+  device = device
+)
+
+# Run forward pass
+test_output = test_model(test_input)
+
+# Inspect output
+cat("Input dimensions:", test_input$size(), "\n")
+cat("Output dimensions:", test_output$size(), "\n")
+cat("Output range:", as.numeric(test_output$min()), "to",
+    as.numeric(test_output$max()), "\n")
+```
+
+## 3. Configure the loss function, optimizer, and training controls.
+
+```{r}
+# Configure training hyperparameters
+learning_rate = 0.001
+batch_size = 32
+max_epochs = 200
+patience = 20
+min_delta = 0.0001
+
+# Configure loss function
+loss_function = nn_bce_loss()
+
+# Report training configuration
+cat("Learning rate:", learning_rate, "\n")
+cat("Batch size:", batch_size, "\n")
+cat("Maximum epochs:", max_epochs, "\n")
+cat("Early stopping patience:", patience, "\n")
+cat("Minimum validation loss improvement:", min_delta, "\n")
+```
+
+```{r}
+# Convert fold data to PyTorch tensors
+prepare_fold_tensors = function(fold_data, device) {
+
+  X_train = torch_tensor(
+    fold_data$X_train,
+    dtype = torch_float(),
+    device = device
+  )
+
+  Y_train = torch_tensor(
+    fold_data$Y_train,
+    dtype = torch_float(),
+    device = device
+  )
+
+  X_val = torch_tensor(
+    fold_data$X_val,
+    dtype = torch_float(),
+    device = device
+  )
+
+  Y_val = torch_tensor(
+    fold_data$Y_val,
+    dtype = torch_float(),
+    device = device
+  )
+
+  list(
+    X_train = X_train,
+    Y_train = Y_train,
+    X_val = X_val,
+    Y_val = Y_val
+  )
+}
+```
+
+Test the helper function above that convers R matrices into torch tensors.
+
+```{r}
+# Prepare fold 1 tensors
+test_tensors = prepare_fold_tensors(
+  mlp_fold_data[[1]],
+  device
+)
+
+# Inspect tensor dimensions and data types
+cat("X_train:", test_tensors$X_train$size(), "\n")
+cat("Y_train:", test_tensors$Y_train$size(), "\n")
+cat("X_val:", test_tensors$X_val$size(), "\n")
+cat("Y_val:", test_tensors$Y_val$size(), "\n")
+
+cat("Predictor dtype:\n")
+print(test_tensors$X_train$dtype)
+
+cat("Response dtype:\n")
+print(test_tensors$Y_train$dtype)
+```
+
+## 4. Train and validate across the five spatial folds.
+
+Build the function for training the MLP.
+```{r}
+# Train one MLP model
+train_mlp = function(
+  fold_data,
+  fold,
+  device,
+  learning_rate,
+  batch_size,
+  max_epochs,
+  patience,
+  min_delta
+) {
+
+  # Prepare tensors
+  tensors = prepare_fold_tensors(fold_data, device)
+
+  X_train = tensors$X_train
+  Y_train = tensors$Y_train
+  X_val = tensors$X_val
+  Y_val = tensors$Y_val
+
+  # Initialize model
+  model = mlp_model(
+    input_size = ncol(fold_data$X_train),
+    output_size = ncol(fold_data$Y_train)
+  )
+
+  model$to(device = device)
+
+  # Initialize optimizer
+  optimizer = optim_adam(
+    model$parameters,
+    lr = learning_rate
+  )
+
+  # Initialize early stopping
+  best_val_loss = Inf
+  best_epoch = 0
+  epochs_without_improvement = 0
+  best_model_state = NULL
+
+  # Store training history
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in 1:max_epochs) {
+
+    model$train()
+    train_loss_total = 0
+
+    # Shuffle training samples
+    sample_order = sample(
+      seq_len(X_train$size(1))
+    )
+
+    batch_starts = seq(
+      1,
+      length(sample_order),
+      by = batch_size
+    )
+
+    for (batch_start in batch_starts) {
+
+      batch_indices = sample_order[
+        batch_start:min(
+          batch_start + batch_size - 1,
+          length(sample_order)
+        )
+      ]
+
+      batch_indices = torch_tensor(
+        batch_indices,
+        dtype = torch_long(),
+        device = device
+      )
+
+      X_batch = X_train$index_select(1, batch_indices)
+      Y_batch = Y_train$index_select(1, batch_indices)
+
+      optimizer$zero_grad()
+
+      predictions = model(X_batch)
+      loss = loss_function(predictions, Y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total +
+        loss$item() * length(batch_indices)
+    }
+
+    train_loss = train_loss_total / X_train$size(1)
+
+    # Calculate validation loss
+    model$eval()
+
+    with_no_grad({
+      val_predictions = model(X_val)
+      val_loss = loss_function(
+        val_predictions,
+        Y_val
+      )
+    })
+
+    val_loss = val_loss$item()
+
+    # Record history
+    history = rbind(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Check for improvement
+    if (val_loss < best_val_loss - min_delta) {
+
+      best_val_loss = val_loss
+      best_epoch = epoch
+      epochs_without_improvement = 0
+
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+    } else {
+
+      epochs_without_improvement =
+        epochs_without_improvement + 1
+
+    }
+
+    # Early stopping
+    if (epochs_without_improvement >= patience) {
+      break
+    }
+  }
+
+  # Restore best model weights
+  model$load_state_dict(best_model_state)
+
+  list(
+    model = model,
+    history = history,
+    best_epoch = best_epoch,
+    best_val_loss = best_val_loss
+  )
+}
+```
+
+Test the training function on the first fold.
+
+```{r}
+# Test training function on fold 1
+set.seed(123)
+torch_manual_seed(123)
+
+test_training = train_mlp(
+  fold_data = mlp_fold_data[[1]],
+  fold = 1,
+  device = device,
+  learning_rate = learning_rate,
+  batch_size = batch_size,
+  max_epochs = 1,
+  patience = patience,
+  min_delta = min_delta
+)
+
+# Inspect test results
+cat("Best epoch:", test_training$best_epoch, "\n")
+cat("Best validation loss:", test_training$best_val_loss, "\n")
+
+print(test_training$history)
+
+# Confirm model output dimensions
+test_predictions = test_training$model(test_tensors$X_val)
+
+cat(
+  "Prediction dimensions:",
+  test_predictions$size(),
+  "\n"
+)
+```
+
+Training function ran, calculated training and validation losses, and the prediction dimensions are what we expect.
+
+Now let's train across all five folds.
+
+```{r}
+# Initialize results storage
+mlp_results = vector("list", length = 5)
+
+# Train one model per spatial fold
+for (fold in 1:5) {
+
+  cat("\n============================\n")
+  cat("Training fold:", fold, "\n")
+  cat("============================\n")
+
+  set.seed(123 + fold)
+  torch_manual_seed(123 + fold)
+
+  mlp_results[[fold]] = train_mlp(
+    fold_data = mlp_fold_data[[fold]],
+    fold = fold,
+    device = device,
+    learning_rate = learning_rate,
+    batch_size = batch_size,
+    max_epochs = max_epochs,
+    patience = patience,
+    min_delta = min_delta
+  )
+
+  cat(
+    "Best epoch:",
+    mlp_results[[fold]]$best_epoch,
+    "\n"
+  )
+
+  cat(
+    "Best validation loss:",
+    mlp_results[[fold]]$best_val_loss,
+    "\n"
+  )
+}
+```
+Plot training and validation loss.
+
+```{r}
+# Combine training histories across folds
+mlp_history = bind_rows(
+  lapply(1:5, function(fold) {
+    mlp_results[[fold]]$history %>%
+      mutate(fold = factor(fold))
+  })
+)
+
+# Reshape for plotting
+mlp_history_long = mlp_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "dataset",
+    values_to = "loss"
+  ) %>%
+  mutate(
+    dataset = recode(
+      dataset,
+      train_loss = "Training",
+      val_loss = "Validation"
+    )
+  )
+
+# Plot loss curves
+ggplot(
+  mlp_history_long,
+  aes(
+    x = epoch,
+    y = loss,
+    color = dataset
+  )
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.5) +
+  facet_wrap(~ fold, scales = "free_x") +
+  labs(
+    title = "MLP Training and Validation Loss",
+    x = "Epoch",
+    y = "Binary Cross-Entropy Loss",
+    color = "Dataset"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold")
+  )
+```
+
+There might be a little overfitting, but the models mostly plateau rather than increasing dramatically in validation loss. The early stopping worked by retaining the weights with the lowest validation loss.
+
+## 5. Generate out-of-fold predictions.
+
+```{r}
+# Initialize out-of-fold prediction matrix
+oof_predictions = matrix(
+  NA_real_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(mlp_fold_data[[1]]$Y_val)
+)
+
+rownames(oof_predictions) = sample_folds$sample_number
+colnames(oof_predictions) = colnames(mlp_fold_data[[1]]$Y_val)
+
+# Generate predictions for each validation fold
+for (fold in 1:5) {
+
+  cat("\nGenerating predictions for fold:", fold, "\n")
+
+  # Retrieve validation data
+  tensors = prepare_fold_tensors(
+    mlp_fold_data[[fold]],
+    device
+  )
+
+  # Identify original sample positions
+  sample_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$X_val)
+  )
+
+  # Generate predictions using the best model
+  mlp_results[[fold]]$model$eval()
+
+  with_no_grad({
+
+    predictions = mlp_results[[fold]]$model(
+      tensors$X_val
+    )
+
+  })
+
+  # Convert predictions to an R matrix
+  predictions = as_array(
+    predictions$to(device = torch_device("cpu"))
+  )
+
+  # Store predictions in original sample order
+  oof_predictions[sample_indices, ] = predictions
+
+  cat(
+    "Predictions generated:",
+    nrow(predictions),
+    "\n"
+  )
+}
+
+# Confirm prediction dimensions
+cat(
+  "\nOOF prediction dimensions:",
+  dim(oof_predictions),
+  "\n"
+)
+
+# Check prediction completeness
+cat(
+  "Missing predictions:",
+  sum(is.na(oof_predictions)),
+  "\n"
+)
+
+cat(
+  "All predictions finite:",
+  all(is.finite(oof_predictions)),
+  "\n"
+)
+
+cat(
+  "Prediction range:",
+  range(oof_predictions),
+  "\n"
+)
+```
+
+Rebuild observed response matrix.
+
+```{r}
+# Initialize observed response matrix
+oof_observed = matrix(
+  NA_integer_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(mlp_fold_data[[1]]$Y_val)
+)
+
+rownames(oof_observed) = sample_folds$sample_number
+colnames(oof_observed) = colnames(mlp_fold_data[[1]]$Y_val)
+
+# Assemble observed responses across validation folds
+for (fold in 1:5) {
+
+  sample_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$Y_val)
+  )
+
+  oof_observed[sample_indices, ] =
+    mlp_fold_data[[fold]]$Y_val
+}
+
+# Validate observed response matrix
+cat(
+  "Observed response dimensions:",
+  dim(oof_observed),
+  "\n"
+)
+
+cat(
+  "Missing responses:",
+  sum(is.na(oof_observed)),
+  "\n"
+)
+
+cat(
+  "Binary responses only:",
+  all(oof_observed %in% c(0, 1)),
+  "\n"
+)
+
+cat(
+  "Prediction and response dimensions match:",
+  identical(dim(oof_predictions), dim(oof_observed)),
+  "\n"
+)
+
+cat(
+  "Taxon columns match:",
+  identical(colnames(oof_predictions), colnames(oof_observed)),
+  "\n"
+)
+```
+
+## 6. Evaluate performance across taxa and folds.
+
+```{r}
+# Initialize taxon-level performance metrics
+mlp_metrics = data.frame(
+  VT_ID = colnames(oof_observed),
+  prevalence = NA_real_,
+  ROC_AUC = NA_real_,
+  PR_AUC = NA_real_
+)
+
+# Calculate performance for each taxon
+for (taxon in seq_len(ncol(oof_observed))) {
+
+  observed = oof_observed[, taxon]
+  predicted = oof_predictions[, taxon]
+
+  # Calculate prevalence
+  mlp_metrics$prevalence[taxon] = mean(observed)
+
+  # Calculate ROC-AUC
+  roc_result = pROC::roc(
+    response = observed,
+    predictor = predicted,
+    levels = c(0, 1),
+    direction = "<",
+    quiet = TRUE
+  )
+
+  mlp_metrics$ROC_AUC[taxon] = as.numeric(
+    pROC::auc(roc_result)
+  )
+
+  # Calculate PR-AUC
+  pr_result = PRROC::pr.curve(
+    scores.class0 = predicted[observed == 1],
+    scores.class1 = predicted[observed == 0],
+    curve = FALSE
+  )
+
+  mlp_metrics$PR_AUC[taxon] = pr_result$auc.integral
+}
+
+# Summarize performance across taxa
+mlp_performance_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean = c(
+    mean(mlp_metrics$ROC_AUC, na.rm = TRUE),
+    mean(mlp_metrics$PR_AUC, na.rm = TRUE)
+  ),
+  Median = c(
+    median(mlp_metrics$ROC_AUC, na.rm = TRUE),
+    median(mlp_metrics$PR_AUC, na.rm = TRUE)
+  ),
+  SD = c(
+    sd(mlp_metrics$ROC_AUC, na.rm = TRUE),
+    sd(mlp_metrics$PR_AUC, na.rm = TRUE)
+  )
+)
+
+print(mlp_performance_summary)
+```
+
+Performance across taxa.
+
+```{r}
+# Distribution of taxon-level ROC-AUC
+ggplot(mlp_metrics, aes(x = ROC_AUC)) +
+  geom_histogram(bins = 25) +
+  geom_vline(
+    xintercept = 0.5,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Distribution of ROC-AUC Across AMF Taxa",
+    x = "ROC-AUC",
+    y = "Number of taxa"
+  ) +
+  theme_minimal()
+
+# Distribution of taxon-level PR-AUC
+ggplot(mlp_metrics, aes(x = PR_AUC)) +
+  geom_histogram(bins = 25) +
+  labs(
+    title = "Distribution of PR-AUC Across AMF Taxa",
+    x = "PR-AUC",
+    y = "Number of taxa"
+  ) +
+  theme_minimal()
+```
+```{r}
+# ROC-AUC versus taxon prevalence
+ggplot(
+  mlp_metrics,
+  aes(x = prevalence, y = ROC_AUC)
+) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "loess", se = TRUE) +
+  labs(
+    title = "ROC-AUC versus Taxon Prevalence",
+    x = "Taxon prevalence",
+    y = "ROC-AUC"
+  ) +
+  theme_minimal()
+
+# PR-AUC versus taxon prevalence
+ggplot(
+  mlp_metrics,
+  aes(x = prevalence, y = PR_AUC)
+) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "loess", se = TRUE) +
+  labs(
+    title = "PR-AUC versus Taxon Prevalence",
+    x = "Taxon prevalence",
+    y = "PR-AUC"
+  ) +
+  theme_minimal()
+```
+
+The outcome is similar to the previous Maxent, boosted regression trees, and random forest classifiers with fewer predictors.
+
+PR-AUC is highly correlated with prevalence. Maybe we should include a postive weight in the cross-entropy calculation.
+
+```{r}
+# Define MLP architecture
+mlp_model_weighted = nn_module(
+  "MLP_weighted",
+
+  initialize = function(
+    input_size,
+    output_size,
+    hidden_size_1 = 256,
+    hidden_size_2 = 128,
+    dropout_rate = 0.3
+  ) {
+    self$fc1 = nn_linear(input_size, hidden_size_1)
+    self$fc2 = nn_linear(hidden_size_1, hidden_size_2)
+    self$output = nn_linear(hidden_size_2, output_size)
+
+    self$relu = nn_relu()
+    self$dropout = nn_dropout(p = dropout_rate)
+  },
+
+  forward = function(x) {
+    x = self$fc1(x)
+    x = self$relu(x)
+    x = self$dropout(x)
+
+    x = self$fc2(x)
+    x = self$relu(x)
+    x = self$dropout(x)
+
+    x = self$output(x)
+
+    x
+  }
+)
+```
+
+```{r}
+# Check positive observations in each training fold
+for (fold in 1:5) {
+  positive_counts = colSums(mlp_fold_data[[fold]]$Y_train)
+
+  cat(
+    "\nFold:", fold,
+    "\nTaxa with zero training presences:", sum(positive_counts == 0),
+    "\nMinimum positive count:", min(positive_counts),
+    "\nMaximum positive count:", max(positive_counts),
+    "\n"
+  )
+}
+```
+
+```{r}
+# Calculate and summarise positive class weights by fold
+pos_weight_summary = data.frame()
+
+for (fold in 1:5) {
+  Y_train = mlp_fold_data[[fold]]$Y_train
+
+  positive_counts = colSums(Y_train)
+  negative_counts = nrow(Y_train) - positive_counts
+  pos_weights = negative_counts / positive_counts
+
+  pos_weight_summary = rbind(
+    pos_weight_summary,
+    data.frame(
+      fold = fold,
+      minimum = min(pos_weights),
+      median = median(pos_weights),
+      mean = mean(pos_weights),
+      maximum = max(pos_weights),
+      q90 = quantile(pos_weights, 0.90),
+      q95 = quantile(pos_weights, 0.95)
+    )
+  )
+
+  cat("\nFold:", fold, "\n")
+  print(
+    head(
+      data.frame(
+        VT_ID = names(pos_weights),
+        positive_count = positive_counts,
+        pos_weight = pos_weights
+      )[order(-pos_weights), ],
+      5
+    )
+  )
+}
+
+cat("\nWeight distribution summary:\n")
+print(pos_weight_summary)
+```
+The 95 percentile weights are quite large due to very rare taxa. Let's cap at the 95-th percentile.
+
+```{r}
+# Calculate fold-specific positive class weights with 95th percentile cap
+pos_weight_capped_summary = data.frame()
+
+for (fold in 1:5) {
+  Y_train = mlp_fold_data[[fold]]$Y_train
+
+  positive_counts = colSums(Y_train)
+  negative_counts = nrow(Y_train) - positive_counts
+  pos_weights = negative_counts / positive_counts
+
+  weight_cap = as.numeric(quantile(pos_weights, 0.95))
+  pos_weights_capped = pmin(pos_weights, weight_cap)
+
+  pos_weight_capped_summary = rbind(
+    pos_weight_capped_summary,
+    data.frame(
+      fold = fold,
+      cap = weight_cap,
+      number_capped = sum(pos_weights > weight_cap),
+      maximum_capped = max(pos_weights_capped),
+      median_capped = median(pos_weights_capped)
+    )
+  )
+}
+
+print(pos_weight_capped_summary)
+```
+
+Capping removes 1-8 taxa per fold, removing the most extremely rare taxa without disrupting the overall distribution too severely.
+
+Let's modify train_mlp to calculate the capped weights and include the positive weight in `nn_bce_with_logits loss()`.
+
+```{r}
+# Define MLP training function with weighted binary cross-entropy
+train_mlp_weighted = function(
+  fold_data,
+  fold,
+  device,
+  learning_rate,
+  batch_size,
+  max_epochs,
+  patience,
+  min_delta
+) {
+  tensors = prepare_fold_tensors(fold_data, device)
+
+  X_train = tensors$X_train
+  Y_train = tensors$Y_train
+  X_val = tensors$X_val
+  Y_val = tensors$Y_val
+
+  # Calculate fold-specific positive class weights
+  positive_counts = colSums(fold_data$Y_train)
+  negative_counts = nrow(fold_data$Y_train) - positive_counts
+
+  pos_weights = negative_counts / positive_counts
+  weight_cap = as.numeric(quantile(pos_weights, 0.95))
+  pos_weights = pmin(pos_weights, weight_cap)
+
+  pos_weight_tensor = torch_tensor(
+    pos_weights,
+    dtype = torch_float(),
+    device = device
+  )
+
+  loss_function = nn_bce_with_logits_loss(
+    pos_weight = pos_weight_tensor
+  )
+
+  # Initialise model
+  model = mlp_model_weighted(
+    input_size = ncol(fold_data$X_train),
+    output_size = ncol(fold_data$Y_train)
+  )
+
+  model$to(device = device)
+
+  optimizer = optim_adam(
+    model$parameters,
+    lr = learning_rate
+  )
+
+  # Initialise early stopping
+  best_val_loss = Inf
+  best_epoch = 0
+  patience_counter = 0
+  best_model_state = NULL
+
+  history = data.frame(
+    epoch = integer(),
+    train_loss = numeric(),
+    val_loss = numeric()
+  )
+
+  # Training loop
+  for (epoch in 1:max_epochs) {
+    model$train()
+
+    indices = sample(
+      seq_len(X_train$size(1))
+    )
+
+    train_loss_total = 0
+    n_batches = ceiling(length(indices) / batch_size)
+
+    for (batch in 1:n_batches) {
+      batch_start = (batch - 1) * batch_size + 1
+      batch_end = min(batch * batch_size, length(indices))
+      batch_indices = indices[batch_start:batch_end]
+
+      X_batch = X_train[batch_indices, ]
+      Y_batch = Y_train[batch_indices, ]
+
+      optimizer$zero_grad()
+
+      predictions = model(X_batch)
+      loss = loss_function(predictions, Y_batch)
+
+      loss$backward()
+      optimizer$step()
+
+      train_loss_total = train_loss_total + loss$item()
+    }
+
+    train_loss = train_loss_total / n_batches
+
+    # Calculate validation loss
+    model$eval()
+
+    with_no_grad({
+      val_predictions = model(X_val)
+      val_loss = loss_function(val_predictions, Y_val)
+    })
+
+    val_loss = val_loss$item()
+
+    history = rbind(
+      history,
+      data.frame(
+        epoch = epoch,
+        train_loss = train_loss,
+        val_loss = val_loss
+      )
+    )
+
+    # Update best model and early stopping
+    if (val_loss < best_val_loss - min_delta) {
+      best_val_loss = val_loss
+      best_epoch = epoch
+      patience_counter = 0
+
+      best_model_state = lapply(
+        model$state_dict(),
+        function(x) x$clone()
+      )
+
+    } else {
+      patience_counter = patience_counter + 1
+    }
+
+    if (patience_counter >= patience) {
+      break
+    }
+  }
+
+  # Restore best model
+  model$load_state_dict(best_model_state)
+  model$eval()
+
+  list(
+    model = model,
+    history = history,
+    best_epoch = best_epoch,
+    best_val_loss = best_val_loss,
+    pos_weights = pos_weights,
+    weight_cap = weight_cap
+  )
+}
+```
+
+```{r}
+# Test weighted MLP training function on fold 1
+test_weighted_result = train_mlp_weighted(
+  fold_data = mlp_fold_data[[1]],
+  fold = 1,
+  device = device,
+  learning_rate = learning_rate,
+  batch_size = batch_size,
+  max_epochs = 1,
+  patience = patience,
+  min_delta = min_delta
+)
+
+# Inspect test results
+cat("Best epoch:", test_weighted_result$best_epoch, "\n")
+cat("Best validation loss:", test_weighted_result$best_val_loss, "\n")
+cat("Weight cap:", test_weighted_result$weight_cap, "\n")
+cat("Number of capped weights:",
+    sum(test_weighted_result$pos_weights >= test_weighted_result$weight_cap),
+    "\n")
+```
+
+```{r}
+# Train weighted MLP across five spatial folds
+mlp_weighted_results = vector("list", 5)
+
+for (fold in 1:5) {
+  cat("\nTraining weighted MLP - Fold", fold, "\n")
+
+  mlp_weighted_results[[fold]] = train_mlp_weighted(
+    fold_data = mlp_fold_data[[fold]],
+    fold = fold,
+    device = device,
+    learning_rate = learning_rate,
+    batch_size = batch_size,
+    max_epochs = max_epochs,
+    patience = patience,
+    min_delta = min_delta
+  )
+
+  cat(
+    "Best epoch:", mlp_weighted_results[[fold]]$best_epoch,
+    "| Best validation loss:",
+    mlp_weighted_results[[fold]]$best_val_loss,
+    "| Weight cap:",
+    mlp_weighted_results[[fold]]$weight_cap,
+    "\n"
+  )
+}
+```
+```{r}
+# Combine weighted training histories
+mlp_weighted_history = bind_rows(
+  lapply(seq_along(mlp_weighted_results), function(fold) {
+    mlp_weighted_results[[fold]]$history %>%
+      mutate(fold = factor(fold))
+  })
+)
+
+# Reshape weighted history for plotting
+mlp_weighted_history_long = mlp_weighted_history %>%
+  pivot_longer(
+    cols = c(train_loss, val_loss),
+    names_to = "dataset",
+    values_to = "loss"
+  )
+
+# Plot weighted training and validation loss
+ggplot(
+  mlp_weighted_history_long,
+  aes(x = epoch, y = loss, colour = dataset)
+) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ fold, scales = "free_y") +
+  labs(
+    title = "Weighted MLP Training and Validation Loss",
+    x = "Epoch",
+    y = "Weighted Binary Cross-Entropy Loss",
+    colour = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Initialise weighted out-of-fold prediction matrix
+oof_predictions_weighted = matrix(
+  NA_real_,
+  nrow = nrow(sample_folds),
+  ncol = ncol(mlp_fold_data[[1]]$Y_val)
+)
+
+rownames(oof_predictions_weighted) = sample_folds$sample_number
+colnames(oof_predictions_weighted) = colnames(mlp_fold_data[[1]]$Y_val)
+
+# Generate weighted out-of-fold predictions
+for (fold in 1:5) {
+  tensors = prepare_fold_tensors(mlp_fold_data[[fold]], device)
+
+  sample_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$X_val)
+  )
+
+  mlp_weighted_results[[fold]]$model$eval()
+
+  with_no_grad({
+    logits = mlp_weighted_results[[fold]]$model(tensors$X_val)
+    predictions = torch_sigmoid(logits)
+  })
+
+  predictions = as_array(
+    predictions$to(device = torch_device("cpu"))
+  )
+
+  oof_predictions_weighted[sample_indices, ] = predictions
+}
+
+# Check weighted out-of-fold predictions
+cat(
+  "Dimensions:",
+  dim(oof_predictions_weighted),
+  "\n"
+)
+
+cat(
+  "Missing predictions:",
+  sum(is.na(oof_predictions_weighted)),
+  "\n"
+)
+
+cat(
+  "All predictions finite:",
+  all(is.finite(oof_predictions_weighted)),
+  "\n"
+)
+
+cat(
+  "Prediction range:",
+  range(oof_predictions_weighted),
+  "\n"
+)
+```
+
+```{r}
+# Calculate weighted MLP performance metrics
+mlp_metrics_weighted = data.frame(
+  VT_ID = colnames(oof_observed),
+  prevalence = NA_real_,
+  ROC_AUC = NA_real_,
+  PR_AUC = NA_real_
+)
+
+for (taxon in seq_len(ncol(oof_observed))) {
+  observed = oof_observed[, taxon]
+  predicted = oof_predictions_weighted[, taxon]
+
+  mlp_metrics_weighted$prevalence[taxon] = mean(observed)
+
+  roc_result = pROC::roc(
+    response = observed,
+    predictor = predicted,
+    levels = c(0, 1),
+    direction = "<",
+    quiet = TRUE
+  )
+
+  mlp_metrics_weighted$ROC_AUC[taxon] = as.numeric(
+    pROC::auc(roc_result)
+  )
+
+  pr_result = PRROC::pr.curve(
+    scores.class0 = predicted[observed == 1],
+    scores.class1 = predicted[observed == 0],
+    curve = FALSE
+  )
+
+  mlp_metrics_weighted$PR_AUC[taxon] = pr_result$auc.integral
+}
+
+# Summarise weighted MLP performance
+weighted_performance_summary = data.frame(
+  Metric = c("ROC-AUC", "PR-AUC"),
+  Mean = c(
+    mean(mlp_metrics_weighted$ROC_AUC),
+    mean(mlp_metrics_weighted$PR_AUC)
+  ),
+  Median = c(
+    median(mlp_metrics_weighted$ROC_AUC),
+    median(mlp_metrics_weighted$PR_AUC)
+  ),
+  SD = c(
+    sd(mlp_metrics_weighted$ROC_AUC),
+    sd(mlp_metrics_weighted$PR_AUC)
+  )
+)
+
+print(weighted_performance_summary)
+```
+
+The model is only marginally better in terms of ROC-AUC and comparable to earlier SDMs.
+
+```{r}
+# Plot weighted ROC-AUC against prevalence
+ggplot(
+  mlp_metrics_weighted,
+  aes(x = prevalence, y = ROC_AUC)
+) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = TRUE) +
+  labs(
+    title = "Weighted MLP: ROC-AUC by Taxon Prevalence",
+    x = "Taxon prevalence",
+    y = "ROC-AUC"
+  ) +
+  theme_minimal()
+
+# Plot weighted PR-AUC against prevalence
+ggplot(
+  mlp_metrics_weighted,
+  aes(x = prevalence, y = PR_AUC)
+) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = TRUE) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Weighted MLP: PR-AUC by Taxon Prevalence",
+    x = "Taxon prevalence",
+    y = "PR-AUC"
+  ) +
+  theme_minimal()
+```
+
+Let's move on to the CNN. I don't think the MLP is performing that well.
