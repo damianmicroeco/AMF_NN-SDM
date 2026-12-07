@@ -3316,7 +3316,7 @@ names(cnn_imputation_mask) = cnn_predictor_names
 The imputed predictors and corrected masks are loaded. We need to validate them before extracting the 33 × 33 patches.
 
 We should check:
-1. All 25 layers are present and in the correct order.
+1. All 26 layers are present and in the correct order.
 2. The imputed rasters and masks have exactly the same geometry as the original CNN cube.
 3. The three protected-area masks contain only zeros.
 4. Whether any NA values remain in the imputed predictors or masks.
@@ -4728,7 +4728,7 @@ cnn_categorical_indices = match(
 # Verify predictor classifications
 stopifnot(
   length(cnn_continuous_indices) == 17,
-  length(cnn_categorical_indices) == 7,
+  length(cnn_categorical_indices) == 8,
   !anyNA(cnn_continuous_indices),
   !anyNA(cnn_categorical_indices),
   length(intersect(
@@ -5031,15 +5031,15 @@ for (fold in 1:5) {
     NA_real_,
     dim = c(
       dim(cnn_patches_scaled[[fold]])[1:3],
-      25
+      26
     )
   )
 
-  # Copy the 24 existing predictor channels
-  fold_patches[, , , 1:24] = cnn_patches_scaled[[fold]]
+  # Copy the 25 existing predictor channels
+  fold_patches[, , , 1:25] = cnn_patches_scaled[[fold]]
 
-  # Add terrestrial mask as channel 25
-  fold_patches[, , , 25] = as.numeric(cnn_terrestrial_mask)
+  # Add terrestrial mask as channel 26
+  fold_patches[, , , 26] = as.numeric(cnn_terrestrial_mask)
 
   # Preserve sample and predictor names
   dimnames(fold_patches) = list(
@@ -5286,7 +5286,7 @@ length(cnn_final_channel_names)
 anyDuplicated(cnn_final_channel_names)
 
 # Inspect channel names
-head(cnn_final_channel_names, 25)
+head(cnn_final_channel_names, 26)
 
 tail(cnn_final_channel_names, 10)
 
@@ -5472,14 +5472,14 @@ for (fold in 1:5) {
 
   cnn_final_validation$correct_dimensions[fold] = identical(
     dim(patches),
-    c(609L, 33L, 33L, 202L)
+    c(609L, 33L, 33L, 233L)
   )
 
   cnn_final_validation$all_finite[fold] = all(
     is.finite(patches)
   )
 
-  mask_values = patches[, , , 202]
+  mask_values = patches[, , , 233]
 
   cnn_final_validation$valid_terrestrial_mask[fold] = all(
     mask_values %in% c(0, 1)
@@ -5633,7 +5633,7 @@ for (fold in 1:5) {
     dim(cnn_fold_data[[fold]]$X_train),
     c(
       nrow(mlp_fold_data[[fold]]$X_train),
-      33L, 33L, 202L
+      33L, 33L, 233L
     )
   )
 
@@ -5641,7 +5641,7 @@ for (fold in 1:5) {
     dim(cnn_fold_data[[fold]]$X_val),
     c(
       nrow(mlp_fold_data[[fold]]$X_val),
-      33L, 33L, 202L
+      33L, 33L, 233L
     )
   )
 
@@ -5701,12 +5701,12 @@ for (fold in 1:5) {
 
   cnn_fold_validation$train_dimensions_match[fold] = identical(
     dim(cnn_fold_data[[fold]]$X_train),
-    c(nrow(mlp_fold_data[[fold]]$X_train), 33L, 33L, 202L)
+    c(nrow(mlp_fold_data[[fold]]$X_train), 33L, 33L, 233L)
   )
 
   cnn_fold_validation$val_dimensions_match[fold] = identical(
     dim(cnn_fold_data[[fold]]$X_val),
-    c(nrow(mlp_fold_data[[fold]]$X_val), 33L, 33L, 202L)
+    c(nrow(mlp_fold_data[[fold]]$X_val), 33L, 33L, 233L)
   )
 
   cnn_fold_validation$train_samples_match[fold] = identical(

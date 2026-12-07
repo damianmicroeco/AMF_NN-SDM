@@ -3042,7 +3042,7 @@ cnn_weight_decay_performance_summary = data.frame(
 cnn_weight_decay_performance_summary
 ```
 
-This model works substantially better.
+This model works the best so far.
 
 ```{r}
 # Compare weight decay CNN against original CNN
@@ -3090,7 +3090,6 @@ cnn_weight_decay_change_summary = data.frame(
 
 cnn_weight_decay_change_summary
 ```
-More taxa have improved predictions.
 
 ```{r}
 # Verify taxon alignment
@@ -3175,7 +3174,9 @@ ggsave(
 )
 ```
 
-The summary here is that this new model with weight decay of 0.001 and drop-out of 0.3 is a good starting point to now play with feature engineering of some of the categorical values. It is not infeasible to convert some of the categorical values into continuous distance metrics since we know a priori that some categories are more similar to each other than all other categories. Additionally, we will include phylogenetic distance between taxa as a covariate in the model because it may be that more closely-related taxa have similar niche requirements and can inform habitat suitability of the other taxa. We will also include distance to oceanic coastline which may be important if coastal AMF communities are really different.
+The summary here is that this new model with weight decay of 0.001 and drop-out of 0.3 (sometimes) is a good starting point to now play with feature engineering of some of the categorical values. It is not infeasible to convert some of the categorical values into continuous distance metrics since we know a priori that some categories are more similar to each other than all other categories. Additionally, we will include phylogenetic distance between taxa as a covariate in the model because it may be that more closely-related taxa have similar niche requirements and can inform habitat suitability of the other taxa. We will also include distance to oceanic coastline which may be important if coastal AMF communities are really different.
+
+Depending on the run, the baseline can be better or the lower weight decay is. We can test both in a full factorial experimentation of different parameters.
 
 ## 7. Save trained models, predictions, and evaluation results.
 

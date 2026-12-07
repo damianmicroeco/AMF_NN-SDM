@@ -1,0 +1,201 @@
+
+
+processing file: 01_DataPreprocessing.Rmd
+1/229                    
+2/229 [setup]            
+3/229                    
+4/229 [unnamed-chunk-1]  
+5/229                    
+6/229 [unnamed-chunk-2]  
+7/229                    
+8/229 [unnamed-chunk-3]  
+9/229                    
+10/229 [unnamed-chunk-4]  
+11/229 [unnamed-chunk-5]  
+12/229                    
+13/229 [unnamed-chunk-6]  
+14/229                    
+15/229 [unnamed-chunk-7]  
+16/229                    
+17/229 [unnamed-chunk-8]  
+18/229                    
+19/229 [unnamed-chunk-9]  
+20/229                    
+21/229 [unnamed-chunk-10] 
+22/229                    
+23/229 [unnamed-chunk-11] 
+24/229                    
+25/229 [unnamed-chunk-12] 
+26/229                    
+27/229 [unnamed-chunk-13] 
+28/229 [unnamed-chunk-14] 
+29/229                    
+30/229 [unnamed-chunk-15] 
+31/229                    
+32/229 [unnamed-chunk-16] 
+33/229                    
+34/229 [unnamed-chunk-17] 
+35/229                    
+36/229 [unnamed-chunk-18] 
+37/229                    
+38/229 [unnamed-chunk-19] 
+39/229                    
+40/229 [unnamed-chunk-20] 
+41/229                    
+42/229 [unnamed-chunk-21] 
+43/229                    
+44/229 [unnamed-chunk-22] 
+45/229 [unnamed-chunk-23] 
+46/229 [unnamed-chunk-24] 
+47/229                    
+48/229 [unnamed-chunk-25] 
+49/229                    
+50/229 [unnamed-chunk-26] 
+51/229 [unnamed-chunk-27] 
+52/229                    
+53/229 [unnamed-chunk-28] 
+54/229                    
+55/229 [unnamed-chunk-29] 
+56/229                    
+57/229 [unnamed-chunk-30] 
+58/229                    
+59/229 [unnamed-chunk-31] 
+60/229                    
+61/229 [unnamed-chunk-32] 
+62/229                    
+63/229 [unnamed-chunk-33] 
+64/229                    
+65/229 [unnamed-chunk-34] 
+66/229                    
+67/229 [unnamed-chunk-35] 
+68/229                    
+69/229 [unnamed-chunk-36] 
+70/229                    
+71/229 [unnamed-chunk-37] 
+72/229                    
+73/229 [unnamed-chunk-38] 
+74/229                    
+75/229 [unnamed-chunk-39] 
+76/229                    
+77/229 [unnamed-chunk-40] 
+78/229                    
+79/229 [unnamed-chunk-41] 
+80/229                    
+81/229 [unnamed-chunk-42] 
+82/229                    
+83/229 [unnamed-chunk-43] 
+84/229                    
+85/229 [unnamed-chunk-44] 
+86/229                    
+87/229 [unnamed-chunk-45] 
+88/229                    
+89/229 [unnamed-chunk-46] 
+90/229                    
+91/229 [unnamed-chunk-47] 
+92/229 [unnamed-chunk-48] 
+93/229                    
+94/229 [unnamed-chunk-49] 
+95/229                    
+96/229 [unnamed-chunk-50] 
+97/229                    
+98/229 [unnamed-chunk-51] 
+99/229                    
+100/229 [unnamed-chunk-52] 
+101/229                    
+102/229 [unnamed-chunk-53] 
+103/229                    
+104/229 [unnamed-chunk-54] 
+105/229                    
+106/229 [unnamed-chunk-55] 
+107/229                    
+108/229 [unnamed-chunk-56] 
+109/229                    
+110/229 [unnamed-chunk-57] 
+111/229                    
+112/229 [unnamed-chunk-58] 
+113/229                    
+114/229 [unnamed-chunk-59] 
+115/229                    
+116/229 [unnamed-chunk-60] 
+117/229                    
+118/229 [unnamed-chunk-61] 
+119/229                    
+120/229 [unnamed-chunk-62] 
+121/229                    
+122/229 [unnamed-chunk-63] 
+123/229                    
+124/229 [unnamed-chunk-64] 
+125/229                    
+126/229 [unnamed-chunk-65] 
+127/229                    
+128/229 [unnamed-chunk-66] 
+129/229                    
+130/229 [unnamed-chunk-67] 
+131/229                    
+132/229 [unnamed-chunk-68] 
+133/229                    
+134/229 [unnamed-chunk-69] 
+135/229 [unnamed-chunk-70] 
+136/229                    
+137/229 [unnamed-chunk-71] 
+138/229                    
+139/229 [unnamed-chunk-72] 
+140/229                    
+141/229 [unnamed-chunk-73] 
+142/229                    
+143/229 [unnamed-chunk-74] 
+144/229                    
+145/229 [unnamed-chunk-75] 
+146/229                    
+147/229 [unnamed-chunk-76] 
+148/229                    
+149/229 [unnamed-chunk-77] 
+150/229                    
+151/229 [unnamed-chunk-78] 
+152/229                    
+153/229 [unnamed-chunk-79] 
+154/229                    
+155/229 [unnamed-chunk-80] 
+156/229                    
+157/229 [unnamed-chunk-81] 
+158/229                    
+159/229 [unnamed-chunk-82] 
+160/229 [unnamed-chunk-83] 
+161/229                    
+162/229 [unnamed-chunk-84] 
+163/229                    
+164/229 [unnamed-chunk-85] 
+165/229                    
+166/229 [unnamed-chunk-86] 
+167/229                    
+168/229 [unnamed-chunk-87] 
+169/229                    
+170/229 [unnamed-chunk-88] 
+171/229                    
+172/229 [unnamed-chunk-89] 
+173/229                    
+174/229 [unnamed-chunk-90] 
+175/229                    
+176/229 [unnamed-chunk-91] 
+177/229 [unnamed-chunk-92] 
+178/229                    
+179/229 [unnamed-chunk-93] 
+180/229                    
+181/229 [unnamed-chunk-94] 
+182/229 [unnamed-chunk-95] 
+183/229                    
+184/229 [unnamed-chunk-96] 
+185/229                    
+186/229 [unnamed-chunk-97] 
+187/229                    
+188/229 [unnamed-chunk-98] 
+189/229                    
+190/229 [unnamed-chunk-99] 
+Error:
+! length(cnn_categorical_indices) == 7 is not TRUE
+Backtrace:
+    ▆
+ 1. └─base::stopifnot(...)
+
+Quitting from 01_DataPreprocessing.Rmd:4715-4752 [unnamed-chunk-99]
+Execution halted

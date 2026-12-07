@@ -1,0 +1,5693 @@
+---
+title: "Data Preprocessing"
+output: html_document
+date: "2026-11-25"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Preface
+
+In `00_DataCollection.html`, we combined all of our data into a single data cube and ensured they had the same geometry, extent, reference system, etc. The goal in this script is to preprocess the data in `../processed_data/complete_cube.tif` in preparation for input into a neural network. Some of the processes will be centering and scaling continuous data and one-hot encoding categorical data.
+
+The main preliminary goals we want to get through are:
+1. Audit the AusAMF data: sample metadata, VT abundance matrix, taxonomy, and filtering information. Assess sampling structure: sequencing depth, read abundance, VT detections, sampling dates, coordinate precision, and spatial distribution.
+2. Prepare the response matrix: determine how to represent VT detections or abundances for modelling.
+3. Prepare environmental predictors: extract relevant information from `complete_cube.tif` at the sampling locations.
+4. Handle missing data and predictor types: assess scaling, categorical variables, and other preprocessing requirements.
+5. Construct the final NN inputs: create aligned predictor and response matrices, ready for model development.
+
+The assumed working directory is the `jobs` folder.
+
+```{r}
+library(terra)
+library(sf)
+library(tidyterra)
+library(dplyr)
+library(ggplot2)
+library(stringr)
+```
+
+## Projection Paths
+```{r}
+#Rorqual does not have internet access on the node I need, so I saved the tif grid for conversion to CRS 3577
+local_grid = file.path("/home/herna499/links/projects/def-jstinchc/herna499/proj_data")
+
+Sys.setenv(PROJ_DATA = local_grid)
+Sys.setenv(PROJ_LIB  = local_grid)
+Sys.setenv(PROJ_NETWORK = "OFF")
+Sys.setenv(GDAL_HTTP_MAX_RETRY = "0")
+
+message("PROJ Search Paths: ", paste(sf_proj_search_paths(), collapse = ", "))
+
+sf_proj_network(enable = FALSE)
+```
+
+## terra options
+
+```{r}
+# potential work around for R crashing. It shouldn't be a memory issue, but just in case, let's let terra use a temp directory and override the default terra limits by using BIGTIFF=YES.
+
+# Set temporary directory
+terra_tmp = "../processed_data/terra_temp"
+
+dir.create(
+  terra_tmp,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+terraOptions(
+  tempdir = terra_tmp,
+  memfrac = 0.5,
+  progress = 1
+)
+```
+
+## 1. AusAMF audit
+
+```{r}
+## Load data
+# AusAMF data
+abundance_matrix = read.csv(
+  "../raw_data/AusAMF/abundance_matrix.csv",
+  check.names = FALSE
+)
+
+sample_metadata = read.csv(
+  "../raw_data/AusAMF/sample_metadata.csv",
+  check.names = FALSE
+)
+
+VT_taxonomy = read.csv(
+  "../raw_data/AusAMF/VT_taxonomy.csv",
+  check.names = FALSE
+)
+
+filtering_info = read.csv(
+  "../raw_data/AusAMF/filtering_info.csv",
+  check.names = FALSE
+)
+
+# Environmental cube
+complete_cube = rast("../processed_data/complete_cube.tif")
+
+## Inspect basic structure
+dim(abundance_matrix)
+dim(sample_metadata)
+dim(VT_taxonomy)
+dim(filtering_info)
+
+head(abundance_matrix)
+head(sample_metadata)
+head(VT_taxonomy)
+head(filtering_info)
+
+complete_cube
+
+## Inspect column names and identifiers
+# Abundance matrix
+colnames(abundance_matrix)[1:10]
+rownames(abundance_matrix)[1:10]
+abundance_matrix[1:5, 1:8]
+
+# Sample metadata
+colnames(sample_metadata)
+sample_metadata[1:5, ]
+
+# VT taxonomy
+colnames(VT_taxonomy)
+VT_taxonomy[1:5, ]
+
+# Filtering information
+filtering_info
+```
+```{r}
+## Validate identifiers
+# Extract sample identifiers
+abundance_sample_ids = colnames(abundance_matrix)[-1]
+metadata_sample_ids = as.character(sample_metadata$sample_number)
+
+# Extract VT identifiers
+abundance_VT_ids = as.character(abundance_matrix[[1]])
+
+# Identify which taxonomy column contains the VT identifiers
+taxonomy_id_matches = sapply(
+  VT_taxonomy,
+  function(x) setequal(as.character(x), abundance_VT_ids)
+)
+
+# Check sample identifiers
+cat("Abundance samples:", length(abundance_sample_ids), "\n")
+cat("Metadata samples:", length(metadata_sample_ids), "\n")
+
+cat(
+  "Samples missing from metadata:",
+  length(setdiff(abundance_sample_ids, metadata_sample_ids)),
+  "\n"
+)
+
+cat(
+  "Samples missing from abundance matrix:",
+  length(setdiff(metadata_sample_ids, abundance_sample_ids)),
+  "\n"
+)
+
+cat(
+  "Duplicate abundance sample IDs:",
+  sum(duplicated(abundance_sample_ids)),
+  "\n"
+)
+
+cat(
+  "Duplicate metadata sample IDs:",
+  sum(duplicated(metadata_sample_ids)),
+  "\n"
+)
+
+# Check VT identifiers
+cat("\nVTs in abundance matrix:", length(abundance_VT_ids), "\n")
+cat("Duplicate VT IDs:", sum(duplicated(abundance_VT_ids)), "\n")
+
+cat("\nTaxonomy columns matching abundance VT IDs:\n")
+print(taxonomy_id_matches)
+#We expect VT_ID to be the only TRUE column
+```
+
+```{r}
+## Inspecting abundance data and sequencing stats
+# Convert abundance values to a numeric matrix
+abundance_values = as.matrix(abundance_matrix[, -1])
+storage.mode(abundance_values) = "numeric"
+
+# Basic summary
+summary(as.vector(abundance_values))
+
+# Check for missing and negative values
+sum(is.na(abundance_values))
+sum(abundance_values < 0, na.rm = TRUE)
+
+# Check zero and non-zero observations
+sum(abundance_values == 0, na.rm = TRUE)
+sum(abundance_values > 0, na.rm = TRUE)
+
+# Total reads per sample
+sample_read_totals = colSums(abundance_values)
+
+summary(sample_read_totals)
+
+# Number of detected VTs per sample
+sample_VT_richness = colSums(abundance_values > 0)
+
+summary(sample_VT_richness)
+```
+
+For this dataset, samples with no sequencing data will be treated as actual absences of AMF. Based on my reading of the original AusAMF paper, I believe the authors did actually confirm that the absence of sequencing data is not the result of poor extractions or sequencing mishaps.
+
+```{r}
+## Identify samples with zero reads. See note above this code chunk.
+
+# Identify samples with zero total reads
+zero_read_samples = names(sample_read_totals)[sample_read_totals == 0]
+
+length(zero_read_samples)
+
+# Inspect their metadata
+zero_read_metadata = sample_metadata[
+  sample_metadata$sample_number %in% zero_read_samples,
+]
+
+zero_read_metadata
+
+# Compare metadata completeness
+colSums(is.na(zero_read_metadata))
+
+# Compare the number of samples with and without reads
+table(sample_read_totals > 0)
+```
+
+```{r}
+# Compare sequencing totals from abundance matrix against metadata
+
+sequencing_check = data.frame(
+  sample_number = colnames(abundance_values),
+  matrix_reads = as.numeric(sample_read_totals)
+)
+
+sequencing_check = merge(
+  sequencing_check,
+  sample_metadata[, c(
+    "sample_number",
+    "cleaned_reads",
+    "total",
+    "total_reads",
+    "species_richness"
+  )],
+  by = "sample_number"
+)
+
+summary(sequencing_check)
+
+# Correlations between read-count measures
+cor(
+  sequencing_check[, c(
+    "matrix_reads",
+    "cleaned_reads",
+    "total",
+    "total_reads"
+  )],
+  use = "complete.obs"
+)
+```
+Data seems consistent between abundance matrix and metadata.
+
+```{r}
+## Sampling campaigns
+# Campaigns
+table(sample_metadata$sampling_campaign, useNA = "ifany")
+
+# Years
+table(sample_metadata$year, useNA = "ifany")
+
+# Quarters
+table(sample_metadata$quarter, useNA = "ifany")
+
+# Months
+table(sample_metadata$month, useNA = "ifany")
+
+# Campaign by year
+table(
+  sample_metadata$sampling_campaign,
+  sample_metadata$year,
+  useNA = "ifany"
+)
+
+summary(sample_metadata[, c("year", "quarter", "month")])
+```
+There is quite a bit of inconsistent sampling over time and across campaigns. This doesn't necessarily invalidate anything, but we should keep this in mind to make sure distributions aren't confounded by time and sampling campaign. In terms of quarters, it's pretty even across seasons with the exception of Q1.
+
+```{r}
+## Spatial structure
+# Coordinate summaries
+summary(sample_metadata[, c("latitude", "longitude")])
+
+# Check coordinate completeness
+sum(is.na(sample_metadata$latitude))
+sum(is.na(sample_metadata$longitude))
+
+# Check duplicate coordinates
+sum(duplicated(
+  sample_metadata[, c("latitude", "longitude")]
+))
+
+# Geographic ranges
+range(sample_metadata$latitude)
+range(sample_metadata$longitude)
+
+# Sampling campaign by geographic region
+# Geographic summary by sampling campaign
+sample_metadata %>%
+  group_by(sampling_campaign) %>%
+  summarise(
+    n_samples = n(),
+    latitude_min = min(latitude),
+    latitude_median = median(latitude),
+    latitude_max = max(latitude),
+    longitude_min = min(longitude),
+    longitude_median = median(longitude),
+    longitude_max = max(longitude)
+  )
+```
+Spatial extents for all data are within Australia. Some data points are spatially duplicated, but they may have been collected at different time points (checked in next chunk).
+
+There is some bias by sampling campaign. Campaign 1 has a more westernly median. The extents are similar so it may not be too bad, but spatial structure may be something to consider.
+
+```{r}
+## Duplicate coordinates
+duplicate_coordinates = sample_metadata %>%
+  group_by(latitude, longitude) %>%
+  filter(n() > 1) %>%
+  arrange(latitude, longitude) %>%
+  mutate(samples_at_location = n()) %>%
+  ungroup()
+
+duplicate_coordinates %>%
+  select(
+    latitude,
+    longitude,
+    sample_number,
+    sampling_campaign,
+    year,
+    samples_at_location
+  )
+
+duplicate_samples = sample_metadata %>%
+  group_by(latitude, longitude) %>%
+  filter(n() > 1) %>%
+  ungroup() %>%
+  select(
+    latitude,
+    longitude,
+    sample_number,
+    FASTQ_name,
+    sampling_campaign,
+    year,
+    month,
+    quarter,
+    soil_depth,
+    cleaned_reads,
+    total_reads,
+    species_richness
+  ) %>%
+  arrange(latitude, longitude, year, month)
+
+duplicate_samples
+
+# The duplicated samples were sampled at different times
+
+## Checking if duplicated samples have identical environmental data
+duplicate_samples_detail = sample_metadata %>%
+  group_by(latitude, longitude) %>%
+  filter(n() > 1) %>%
+  ungroup() %>%
+  select(
+    latitude,
+    longitude,
+    sample_number,
+    year,
+    month,
+    soil_depth,
+    MAT,
+    MAP,
+    elevation,
+    total_N,
+    pH_cacl,
+    totalP,
+    SOC,
+    avail_P
+  ) %>%
+  arrange(latitude, longitude, year, month)
+
+duplicate_samples_detail
+```
+No data are missing without a reason (zero-reads in a sample represents no AMF based on my reading of the original paper). Duplicated records are in fact separate temporal measurements of the same area.
+
+```{r}
+## Coordinate precision
+coordinate_precision = data.frame(
+  latitude = sample_metadata$latitude,
+  longitude = sample_metadata$longitude,
+  latitude_digits = nchar(sub(
+    "^[^.]*\\.?", "",
+    as.character(sample_metadata$latitude)
+  )),
+  longitude_digits = nchar(sub(
+    "^[^.]*\\.?", "",
+    as.character(sample_metadata$longitude)
+  ))
+)
+
+summary(coordinate_precision[, c(
+  "latitude_digits",
+  "longitude_digits"
+)])
+
+coordinate_precision_summary = coordinate_precision %>%
+  count(latitude_digits, longitude_digits) %>%
+  arrange(latitude_digits, longitude_digits) %>%
+  mutate(proportion = n / sum(n))
+
+coordinate_precision_summary
+```
+Precision of coordinates is pretty inconsistent. This might be okay on a continental scale, but something to keep in mind.
+
+### Audit summary
+Main takeaways
+- Dataset integrity: The abundance matrix contains 200 VTs across 610 samples. Sample and VT identifiers match the metadata and taxonomy tables, with no missing or duplicated identifiers.
+- Abundance and detection: Only 6.82% of VT–sample combinations have nonzero reads. Abundances and sequencing depths are highly uneven, with sample richness ranging from 0 to 62 VTs.
+- Zero-read samples: Nine samples have zero reads. I believe these are valid biological non-detections, not technical failures, and should be retained.
+- Sequencing metrics: Metadata total and total_reads agree with abundance-matrix read totals, and species_richness agrees with calculated richness. However, cleaned_reads represents a different metric and should not be used interchangeably.
+- Sampling campaigns: Campaign 1 contains 375 samples (2011–2021), while campaign 2 contains 235 samples (2022–2023). Campaign and year are completely confounded.
+- Geographic sampling bias: The campaigns have broadly overlapping geographic ranges but differ in their geographic distributions: campaign 1 is more westerly, while campaign 2 is more southerly.
+- Coordinate quality: All samples have coordinates, but precision varies substantially. Approximately 42% have seven displayed decimal places, while 32% have only one, introducing positional uncertainty.
+- Repeated coordinates: There are 34 samples sharing coordinates with other samples. They can have different collection dates and environmental measurements, so they should not automatically be aggregated or removed.
+Implications for modelling
+- Retain all 610 samples, including zero-read samples.
+- Preserve raw abundance and sequencing metadata.
+- Consider sequencing-depth effects on VT detection.
+- Do not automatically use campaign or year as ecological predictors.
+- Keep samples sharing coordinates together during spatial cross-validation.
+- Document coordinate uncertainty as a limitation.
+
+## 2. Preparing VT response matrix
+
+We want a binary response matrix of 1 (VT-detected; abundance > 0) and 0 (abundance = 0).
+
+```{r}
+## Build response matrix
+# Assign VT identifiers to rows
+rownames(abundance_values) = as.character(abundance_matrix[[1]])
+
+# Convert read counts to binary detections
+response_matrix = t(abundance_values > 0)
+
+# Convert logical values to integers (0/1)
+storage.mode(response_matrix) = "integer"
+
+# Assign sample and VT identifiers
+rownames(response_matrix) = colnames(abundance_values)
+colnames(response_matrix) = as.character(abundance_matrix[[1]])
+
+# Convert to data frame and add sample identifiers
+response_matrix = as.data.frame(response_matrix)
+
+response_matrix$sample_number = rownames(response_matrix)
+
+response_matrix = response_matrix %>%
+  select(sample_number, everything())
+
+dim(response_matrix)
+head(response_matrix[, 1:6])
+summary(rowSums(response_matrix[, -1]))
+```
+```{r}
+## VT prevalence (i.e., are taxa rare-biased or common-biased)
+# Calculate prevalence for each VT
+VT_prevalence = data.frame(
+  VT_ID = colnames(response_matrix)[-1],
+  n_presences = colSums(response_matrix[, -1]),
+  n_absences = nrow(response_matrix) -
+    colSums(response_matrix[, -1])
+) %>%
+  mutate(
+    prevalence = n_presences / nrow(response_matrix),
+    prevalence_percent = prevalence * 100
+  ) %>%
+  arrange(n_presences)
+
+# Summarise prevalence
+summary(VT_prevalence$n_presences)
+
+# Inspect the rarest and most common VTs
+head(VT_prevalence, 10)
+tail(VT_prevalence, 10)
+```
+Very sparse data. 31% of taxa occur in <= 5 samples. This can be a problem when we do spatial cross-validation because they may be entirely absent in the training datasets. It's possible that VTs show some level of endemism so they seem rare when thinking about them at a continental scale.
+
+```{r}
+# Join binary responses with sample coordinates
+response_spatial = response_matrix %>%
+  left_join(
+    sample_metadata %>%
+      select(sample_number, latitude, longitude),
+    by = "sample_number"
+  )
+
+# Count unique detection locations for each VT
+VT_ids = colnames(response_matrix)[-1]
+
+VT_spatial_prevalence = data.frame(
+  VT_ID = VT_ids,
+  n_presences = colSums(response_matrix[, VT_ids]),
+  n_unique_locations = sapply(VT_ids, function(vt) {
+    detected = response_spatial[response_spatial[[vt]] == 1, ]
+
+    nrow(unique(detected[, c("latitude", "longitude")]))
+  })
+)
+
+summary(VT_spatial_prevalence$n_unique_locations)
+head(VT_spatial_prevalence, 10)
+
+VT_spatial_prevalence = VT_spatial_prevalence %>%
+  mutate(
+    repeated_coordinate_detections =
+      n_presences - n_unique_locations
+  )
+
+summary(VT_spatial_prevalence$repeated_coordinate_detections)
+
+table(VT_spatial_prevalence$repeated_coordinate_detections)
+```
+Most taxa are not repeatedly occurring in the same location so duplicate sampling detected above is not likely to be an issue.
+
+```{r}
+## Assess sparsity
+total_presences = sum(response_matrix[, -1])
+total_combinations = 610 * 200
+
+c(
+  presences = total_presences,
+  absences = total_combinations - total_presences,
+  proportion_present = total_presences / total_combinations
+)
+```
+
+Matches what we expect from the OG abundance matrix.
+
+I don't want to remove the rare taxa (~5-20) just yet because we might end up with a bit of circularity downstream if they are really endemic. If there are less than 5, we strongly end up in a situation where we just don't have enough data.
+
+```{r}
+## Occurrence filter. remove taxa with fewer than 5 occurrences
+
+VT_prevalence = VT_prevalence %>%
+  mutate(
+    retain = n_presences >= 5
+  )
+
+table(VT_prevalence$retain)
+
+retained_VTs = VT_prevalence %>%
+  filter(retain) %>%
+  pull(VT_ID)
+
+response_matrix_filtered = response_matrix %>%
+  select(sample_number, all_of(retained_VTs))
+
+dim(response_matrix_filtered)
+
+# Occurence distribution
+summary(VT_prevalence$n_presences[VT_prevalence$retain])
+
+hist(
+  VT_prevalence$n_presences[VT_prevalence$retain],
+  breaks = 30,
+  main = "Prevalence of retained AMF VTs",
+  xlab = "Number of samples with detections"
+)
+```
+
+```{r}
+## Combine sample metadata with filtered response matrix
+modeling_samples = sample_metadata %>%
+  select(sample_number, latitude, longitude) %>%
+  left_join(
+    response_matrix_filtered,
+    by = "sample_number"
+  )
+
+## Check dimensions
+dim(modeling_samples)
+
+## Check sample identifiers
+sum(duplicated(modeling_samples$sample_number))
+
+## Check missing coordinates
+sum(is.na(modeling_samples$latitude))
+sum(is.na(modeling_samples$longitude))
+
+## Inspect
+head(modeling_samples[, 1:8])
+```
+
+## 3. Preparing environmental predictors
+
+```{r}
+## Check raster hasn't been overwritten or corrupted
+# Check raster CRS
+crs(complete_cube)
+
+# Create spatial points from sample coordinates
+modeling_points = vect(
+  modeling_samples,
+  geom = c("longitude", "latitude"),
+  crs = "EPSG:4326"
+)
+
+# Check point CRS
+crs(modeling_points)
+
+# Check raster CRS
+crs(complete_cube)
+```
+
+```{r}
+## reproject metadata coordinates to match raster's crs
+modeling_points_projected = project(
+  modeling_points,
+  crs(complete_cube)
+)
+
+# Check projected CRS
+crs(modeling_points_projected)
+
+# Inspect projected coordinates
+head(crds(modeling_points_projected))
+```
+
+I was very light-handed with the data collection earlier so the complete data cube has many uninformative layers. We will need to do quite a bit of auditing to make sure we only extract from informative layers.
+
+```{r}
+## Layer inventory
+# Create an inventory of raster layers
+layer_inventory = data.frame(
+  layer_index = 1:nlyr(complete_cube),
+  layer_name = names(complete_cube)
+) %>%
+  mutate(
+    prefix = sub("_.*", "", layer_name)
+  )
+
+# Inspect all layer names, grouped by prefix
+layer_inventory = layer_inventory %>%
+  arrange(prefix, layer_index)
+
+print(layer_inventory, row.names = FALSE)
+
+# Count layers by prefix
+table(layer_inventory$prefix)
+```
+
+```{r}
+# Inspect raster layer data types
+layer_types = data.frame(
+  layer_name = names(complete_cube),
+  datatype = sapply(
+    1:nlyr(complete_cube),
+    function(i) datatype(complete_cube[[i]])
+  )
+)
+
+# Inspect data types by layer
+print(layer_types, row.names = FALSE)
+
+# Count layers by data type
+table(layer_types$datatype)
+```
+```{r}
+## Let's start clearing up the NVIS data. There is a lot of uninformative info.
+## Let's read in the OG dataset to get the `NV_Details` table.
+
+# NVIS source data
+gdb_path = "../raw_data/NVIS_V7/NVIS_V7_0_VECTOR_STATE_FILES_EXT.gdb/"
+
+# Inspect available layers
+NV_avail_layers = st_layers(gdb_path)
+
+NV_avail_layers$name
+
+# Load NVIS lookup tables
+NV_details = as.data.frame(
+  vect(gdb_path, layer = NV_avail_layers$name[9])
+)
+
+NV_flat = as.data.frame(
+  vect(gdb_path, layer = NV_avail_layers$name[10])
+)
+
+# Inspect dimensions
+dim(NV_details)
+dim(NV_flat)
+
+# Inspect field names
+names(NV_details)
+names(NV_flat)
+```
+```{r}
+## How much data is available for us to look at?
+# Inspect completeness of classification levels
+NV_classification_fields = c(
+  "L1_CLASS",
+  "L2_STRUCTURAL_FORMATION",
+  "L3_BROAD_FLORISTIC_FORMATION",
+  "L4_SUB_FORMATION",
+  "L5_ASSOCIATION",
+  "L6_SUB_ASSOCIATION"
+)
+
+data.frame(
+  field = NV_classification_fields,
+  unique_values = sapply(
+    NV_details[NV_classification_fields],
+    function(x) length(unique(na.omit(x)))
+  ),
+  missing_values = sapply(
+    NV_details[NV_classification_fields],
+    function(x) sum(is.na(x))
+  ),
+  missing_percent = sapply(
+    NV_details[NV_classification_fields],
+    function(x) mean(is.na(x)) * 100
+  )
+)
+
+# All 6 NVIS classification levels are complete.
+# L1 and L2 might be more useful for our purposes because the higher level classifications might be too granular and we don't have the data to take advantage of it.
+
+# How does the lookup table connect with original polygon attributes?
+NV_ACT = vect(
+  gdb_path,
+  layer = "NVIS7_0_AUST_EXT_ACT",
+  proxy = TRUE
+)
+
+names(NV_ACT)
+
+## There is no clear NVIS_ID field. Is it MAPUNT_IDENTIFIER?
+# Read ACT attributes without retaining polygon geometry
+NV_ACT_attributes = as.data.frame(
+  vect(
+    gdb_path,
+    layer = "NVIS7_0_AUST_EXT_ACT"
+  ),
+  geom = NULL
+)
+
+# Compare identifier values
+data.frame(
+  field = c("MAPUNT_IDENTIFIER", "NVIS_ID"),
+  example_values = c(
+    paste(head(unique(NV_ACT_attributes$MAPUNT_IDENTIFIER), 5), collapse = "; "),
+    paste(head(NV_details$NVIS_ID, 5), collapse = "; ")
+  )
+)
+
+c(
+  MAPUNT_matches_details = sum(
+    NV_ACT_attributes$MAPUNT_IDENTIFIER %in% NV_details$NVIS_ID,
+    na.rm = TRUE
+  ),
+  MAPUNT_matches_flat = sum(
+    NV_ACT_attributes$MAPUNT_IDENTIFIER %in% NV_flat$NVIS_ID,
+    na.rm = TRUE
+  ),
+  ACT_records = nrow(NV_ACT_attributes)
+)
+
+# NVIS_ID and MAPUNT_IDENTIFIER are not the same
+
+## Are the 6 NVISDSC fields the same as those in NV_details?
+# Compare polygon and lookup values for the first classification level
+data.frame(
+  source = c("ACT polygons", "NV_details"),
+  example_values = c(
+    paste(
+      head(unique(NV_ACT_attributes$NVISDSC1), 10),
+      collapse = "; "
+    ),
+    paste(
+      head(unique(NV_details$L1_CLASS), 10),
+      collapse = "; "
+    )
+  )
+)
+
+# Count matching classification values
+sum(
+  unique(NV_ACT_attributes$NVISDSC1) %in% NV_details$L1_CLASS,
+  na.rm = TRUE
+)
+
+length(unique(na.omit(NV_ACT_attributes$NVISDSC1)))
+
+# NV_details$L1_class is a highly descriptive label while NVIS_ID is a numeric label. This is not joining scheme.
+
+# Check whether NVISDSC1 codes match lookup identifiers
+c(
+  matches_NVIS_ID = sum(
+    unique(NV_ACT_attributes$NVISDSC1) %in% NV_details$NVIS_ID,
+    na.rm = TRUE
+  ),
+  matches_SOURCE_CODE = sum(
+    unique(NV_ACT_attributes$NVISDSC1) %in% NV_details$SOURCE_CODE,
+    na.rm = TRUE
+  )
+)
+
+# Inspect the relevant lookup-table fields
+head(
+  NV_details[, c(
+    "NVIS_ID",
+    "SOURCE_CODE",
+    "LEVEL_OF_DETAIL",
+    "L1_CLASS",
+    "MVG_NUMBER"
+  )],
+  10
+)
+```
+
+`NVISDSC1-NVISDSC6` contain NVIS_ID values, and those values match `NV_details$NVIS_ID`. All 8,060 distinct ACT NVISDSC1 codes matched the lookup table.
+
+We can translate the numeric raster codes into vegetation classifications using NV_details. We can also potentially derive broader vegetation predictors from the finer classifications, such as MVG_NUMBER, MVG_NAME, and the L1–L6 hierarchy.
+
+```{r}
+## Confirm that six NVIS classifications match up to the lookup table
+# Check all six NVIS classification fields against the lookup table
+NVIS_match_check = data.frame(
+  field = paste0("NVISDSC", 1:6),
+  unique_codes = sapply(
+    NV_ACT_attributes[paste0("NVISDSC", 1:6)],
+    function(x) length(unique(na.omit(x)))
+  ),
+  matched_codes = sapply(
+    NV_ACT_attributes[paste0("NVISDSC", 1:6)],
+    function(x) {
+      sum(
+        unique(na.omit(x)) %in% NV_details$NVIS_ID
+      )
+    }
+  )
+)
+
+NVIS_match_check
+```
+
+ACT may not have resolution at all those other layers. Let's just check all the states.
+
+```{r}
+## Testing to limit RAM usage by not loading all the polygons into memory and instead searching with SQL
+# Count populated and distinct NVISDSC1 identifiers directly in the geodatabase
+NV_NSW_test = st_read(
+  gdb_path,
+  query = paste(
+    "SELECT",
+    "COUNT(NVISDSC1) AS populated,",
+    "COUNT(DISTINCT NVISDSC1) AS unique_codes",
+    "FROM NVIS7_0_AUST_EXT_NSW"
+  ),
+  quiet = TRUE
+)
+
+st_drop_geometry(NV_NSW_test)
+
+# Summarize all six NVIS classification fields in NSW
+NV_NSW_summary = st_read(
+  gdb_path,
+  query = paste(
+    "SELECT",
+    "COUNT(NVISDSC1) AS NVISDSC1_populated,",
+    "COUNT(DISTINCT NVISDSC1) AS NVISDSC1_unique,",
+    "COUNT(NVISDSC2) AS NVISDSC2_populated,",
+    "COUNT(DISTINCT NVISDSC2) AS NVISDSC2_unique,",
+    "COUNT(NVISDSC3) AS NVISDSC3_populated,",
+    "COUNT(DISTINCT NVISDSC3) AS NVISDSC3_unique,",
+    "COUNT(NVISDSC4) AS NVISDSC4_populated,",
+    "COUNT(DISTINCT NVISDSC4) AS NVISDSC4_unique,",
+    "COUNT(NVISDSC5) AS NVISDSC5_populated,",
+    "COUNT(DISTINCT NVISDSC5) AS NVISDSC5_unique,",
+    "COUNT(NVISDSC6) AS NVISDSC6_populated,",
+    "COUNT(DISTINCT NVISDSC6) AS NVISDSC6_unique",
+    "FROM NVIS7_0_AUST_EXT_NSW"
+  ),
+  quiet = TRUE
+)
+
+st_drop_geometry(NV_NSW_summary)
+
+## Okay, we've confirmed that resolution in terms of NVIS descriptions is not the same across all states and that this SQL strategy limits RAM usage. Repeat for all 8 states.
+```
+```{r}
+# Summarize NVIS classification coverage across all jurisdictions
+NV_state_layers = NV_avail_layers$name[1:8]
+
+NVIS_state_coverage = lapply(NV_state_layers, function(layer_name) {
+
+  query_fields = unlist(lapply(1:6, function(i) {
+    field = paste0("NVISDSC", i)
+
+    c(
+      paste0("COUNT(", field, ") AS ", field, "_populated"),
+      paste0("COUNT(DISTINCT ", field, ") AS ", field, "_unique")
+    )
+  }))
+
+  query = paste(
+    "SELECT",
+    paste(query_fields, collapse = ", "),
+    "FROM",
+    layer_name
+  )
+
+  result = st_read(
+    gdb_path,
+    query = query,
+    quiet = TRUE
+  )
+
+  result = st_drop_geometry(result)
+
+  result$state = sub("NVIS7_0_AUST_EXT_", "", layer_name)
+
+  result
+})
+
+NVIS_state_coverage = bind_rows(NVIS_state_coverage) %>%
+  select(state, everything())
+
+NVIS_state_coverage
+```
+
+The takeaway here is that depth of classification is inconsistent across states. We can use NVISDSC1 for all states, maybe use NVISDSC2 as supplementary information. Level 3 might be too inconsistent/patchy. Levels 4-6 will be unusable. So, moving forward, we will definitely use Level 1. Level 2 might be usable. We will determine this later.
+
+```{r}
+# Summarize the classification categories in the NVIS lookup table
+NVIS_lookup_summary = data.frame(
+  field = c(
+    "L1_CLASS",
+    "L2_STRUCTURAL_FORMATION",
+    "L3_BROAD_FLORISTIC_FORMATION",
+    "MVG_NAME",
+    "MVS_NAME"
+  ),
+  unique_categories = sapply(
+    NV_details[c(
+      "L1_CLASS",
+      "L2_STRUCTURAL_FORMATION",
+      "L3_BROAD_FLORISTIC_FORMATION",
+      "MVG_NAME",
+      "MVS_NAME"
+    )],
+    function(x) length(unique(na.omit(x)))
+  )
+)
+
+NVIS_lookup_summary
+
+## L1 is definitely usable and has pretty fine detailing of categories with 73 unique categories for vegetation class. L2 might be a little harder to use with 610 data points. L3 is unusable. MVG and MVS will definitely be usable, but let's confirm it's coverage (how many entries have valid MVG and MVS labels).
+```
+
+```{r}
+# Examine completeness and category counts for MVG and MVS
+data.frame(
+  field = c("MVG_NUMBER", "MVG_NAME", "MVS_NUMBER", "MVS_NAME"),
+  populated = sapply(
+    NV_details[c("MVG_NUMBER", "MVG_NAME", "MVS_NUMBER", "MVS_NAME")],
+    function(x) sum(!is.na(x))
+  ),
+  unique_categories = sapply(
+    NV_details[c("MVG_NUMBER", "MVG_NAME", "MVS_NUMBER", "MVS_NAME")],
+    function(x) length(unique(na.omit(x)))
+  )
+)
+
+## MVG and MVS are all complete with no missing values. *cue the fireworks*
+```
+
+```{r}
+## Are any polygons missing MVG and MVS values?
+# Extract distinct NSW NVISDSC1 identifiers using GDAL SQL
+NV_NSW_ids = st_read(
+  gdb_path,
+  query = paste(
+    "SELECT DISTINCT NVISDSC1",
+    "FROM NVIS7_0_AUST_EXT_NSW",
+    "WHERE NVISDSC1 IS NOT NULL"
+  ),
+  quiet = TRUE
+)
+
+NV_NSW_ids = st_drop_geometry(NV_NSW_ids)
+
+# Check lookup matches
+c(
+  NSW_unique_ids = nrow(NV_NSW_ids),
+  matched_lookup_ids = sum(
+    NV_NSW_ids$NVISDSC1 %in% NV_details$NVIS_ID
+  )
+)
+
+# Join NSW classification IDs to the NVIS lookup table
+NV_NSW_lookup = NV_NSW_ids %>%
+  left_join(
+    NV_details %>%
+      select(NVIS_ID, MVG_NUMBER, MVG_NAME, MVS_NUMBER, MVS_NAME),
+    by = c("NVISDSC1" = "NVIS_ID")
+  )
+
+# Count represented MVG and MVS categories (take-away: NSW has high representation of most MVGs and MVSs)
+data.frame(
+  classification = c("MVG", "MVS"),
+  unique_categories = c(
+    n_distinct(NV_NSW_lookup$MVG_NUMBER),
+    n_distinct(NV_NSW_lookup$MVS_NUMBER)
+  )
+)
+
+# Check completeness of the NSW MVG and MVS classifications (take-away: no missing data)
+data.frame(
+  field = c("MVG_NUMBER", "MVG_NAME", "MVS_NUMBER", "MVS_NAME"),
+  missing = sapply(
+    NV_NSW_lookup[c("MVG_NUMBER", "MVG_NAME", "MVS_NUMBER", "MVS_NAME")],
+    function(x) sum(is.na(x))
+  )
+)
+
+# Retrieve distinct NVISDSC1 identifiers for each jurisdiction
+NVIS_state_ids = lapply(NV_state_layers, function(layer_name) {
+
+  ids = st_read(
+    gdb_path,
+    query = paste(
+      "SELECT DISTINCT NVISDSC1",
+      "FROM", layer_name,
+      "WHERE NVISDSC1 IS NOT NULL"
+    ),
+    quiet = TRUE
+  )
+
+  ids = st_drop_geometry(ids)
+
+  data.frame(
+    state = sub("NVIS7_0_AUST_EXT_", "", layer_name),
+    unique_ids = nrow(ids),
+    matched_ids = sum(ids$NVISDSC1 %in% NV_details$NVIS_ID)
+  )
+})
+
+NVIS_state_id_coverage = bind_rows(NVIS_state_ids)
+
+NVIS_state_id_coverage
+
+
+## Repeat for the whole dataset
+# Summarize MVG and MVS diversity across jurisdictions (take-away: the MVG and MVS classifications are broadly represented across states!!!! Yay!)
+NVIS_state_vegetation = lapply(NV_state_layers, function(layer_name) {
+
+  ids = st_read(
+    gdb_path,
+    query = paste(
+      "SELECT DISTINCT NVISDSC1",
+      "FROM", layer_name,
+      "WHERE NVISDSC1 IS NOT NULL"
+    ),
+    quiet = TRUE
+  )
+
+  ids = st_drop_geometry(ids)
+
+  lookup = ids %>%
+    left_join(
+      NV_details %>%
+        select(NVIS_ID, MVG_NUMBER, MVS_NUMBER),
+      by = c("NVISDSC1" = "NVIS_ID")
+    )
+
+  data.frame(
+    state = sub("NVIS7_0_AUST_EXT_", "", layer_name),
+    MVG_categories = n_distinct(lookup$MVG_NUMBER),
+    MVS_categories = n_distinct(lookup$MVS_NUMBER)
+  )
+})
+
+NVIS_state_vegetation = bind_rows(NVIS_state_vegetation)
+
+NVIS_state_vegetation
+
+## Find the layer that matches the NVISDSC1 values in the complete_cube raster that can be matched to an MVG. We can use MVS as supplementary information but not as an independent variable because MVG and MVS are related hierarchically
+# Inspect the existing NVIS raster layers
+NVIS_raster_names = names(complete_cube)[
+  grepl("^(ACT|NSW|NT|QLD|SA|TAS|VIC|WA)_", names(complete_cube))
+]
+
+data.frame(
+  layer = NVIS_raster_names,
+  datatype = datatype(
+    complete_cube[[NVIS_raster_names]]
+  )
+)
+
+## Let's see if we can get the original layer names from the original NV_cube
+
+# Load the original NVIS raster cube
+NV_cube = rast("../processed_data/rasters/NV_cube.tif")
+
+# Inspect the original layer names
+data.frame(
+  layer_number = seq_len(nlyr(NV_cube)),
+  layer_name = names(NV_cube)
+)
+
+## We removed the attribute names when building the raster. That's okay, we can replicate the naming logic from 00_DataCollection.Rmd.
+# Read the Tasmania layer schema only
+NV_TAS_schema = st_read(
+  gdb_path,
+  query = paste(
+    "SELECT *",
+    "FROM NVIS7_0_AUST_EXT_TAS",
+    "WHERE 1 = 0"
+  ),
+  quiet = TRUE
+)
+
+# Inspect field names and types
+data.frame(
+  field = names(st_drop_geometry(NV_TAS_schema)),
+  class = vapply(
+    st_drop_geometry(NV_TAS_schema),
+    function(x) class(x)[1],
+    character(1)
+  )
+)
+
+## NVISDSC1 will be the 2nd layer. VEGPROP1 will be the 8th layer. Integer layers come first based on how we built the raster.
+```
+I think I was over-complicating this a bit. A cleaner approach is to determine if we can pull the NVISDSC1 layers from the raster and then pull the MVG and MVS values from the `NV_details` look-up table
+
+```{r}
+# Check whether each NVIS_ID maps to one MVG and MVS
+NV_lookup_check = NV_details %>%
+  group_by(NVIS_ID) %>%
+  summarise(
+    n_MVG = n_distinct(MVG_NUMBER),
+    n_MVS = n_distinct(MVS_NUMBER),
+    .groups = "drop"
+  )
+
+# Summarise lookup consistency
+data.frame(
+  total_NVIS_IDs = nrow(NV_lookup_check),
+  multiple_MVG = sum(NV_lookup_check$n_MVG > 1),
+  multiple_MVS = sum(NV_lookup_check$n_MVS > 1),
+  missing_MVG = sum(NV_lookup_check$n_MVG == 0),
+  missing_MVS = sum(NV_lookup_check$n_MVS == 0)
+)
+
+## Okay. The lookup is complete and unambiguous.
+
+# Create a lookup table for vegetation classifications
+NV_vegetation_lookup = NV_details %>%
+  select(
+    NVIS_ID,
+    MVG_NUMBER,
+    MVG_NAME,
+    MVS_NUMBER,
+    MVS_NAME
+  ) %>%
+  distinct()
+
+# Verify lookup dimensions and uniqueness
+stopifnot(
+  nrow(NV_vegetation_lookup) == n_distinct(NV_vegetation_lookup$NVIS_ID)
+)
+
+dim(NV_vegetation_lookup)
+
+# Summarise the national MVG classification (take-away: a value of 99 should be treated as unknown/NA)
+NV_vegetation_lookup %>%
+  distinct(MVG_NUMBER, MVG_NAME) %>%
+  arrange(MVG_NUMBER)
+
+# Inspect unique values in the Tasmania NVISDSC1 raster (take-away: We have 152 unique values here in the raster but 157 in the polygon. This is close enough and likely okay because some polygons may have been too small)
+NV_TAS_DSC1 = NV_cube[["TAS_2"]]
+
+freq(NV_TAS_DSC1)
+
+# Compare rasterized Tasmania identifiers with the NVIS lookup table
+TAS_raster_ids = freq(NV_TAS_DSC1)$value
+TAS_vector_ids = unique(NV_details$NVIS_ID[
+  NV_details$NVIS_ID %in% TAS_raster_ids
+])
+
+# Check for raster identifiers missing from the lookup table
+TAS_unmatched_ids = setdiff(TAS_raster_ids, NV_details$NVIS_ID)
+
+# Check for lookup identifiers absent from the raster (take-away: we can find all NVISDSC1 classifiers in the lookup table! The 19282 missing ids is okay because the lookup table is for all of Australia and those are likely just not present in Tasmania but present elsewhere in Australia)
+TAS_absent_ids = setdiff(
+  unique(NV_details$NVIS_ID),
+  TAS_raster_ids
+)
+
+length(TAS_raster_ids)
+length(TAS_unmatched_ids)
+TAS_unmatched_ids
+length(TAS_absent_ids)
+
+# Create a lookup table for Tasmania's rasterized NVIS identifiers
+TAS_MVG_lookup = NV_details %>%
+  filter(NVIS_ID %in% TAS_raster_ids) %>%
+  select(NVIS_ID, MVG_NUMBER, MVG_NAME) %>%
+  distinct() %>%
+  arrange(MVG_NUMBER)
+
+# Inspect the resulting lookup table
+dim(TAS_MVG_lookup)
+TAS_MVG_lookup
+
+# Count unique MVG categories represented in Tasmania
+TAS_MVG_lookup %>%
+  distinct(MVG_NUMBER, MVG_NAME) %>%
+  arrange(MVG_NUMBER)
+
+# Count how many NVIS identifiers map to each MVG
+TAS_MVG_lookup %>%
+  count(MVG_NUMBER, MVG_NAME, name = "n_NVIS_IDs") %>%
+  arrange(MVG_NUMBER)
+```
+
+Main take-aways are that we can use the 2nd layer for each state to get the NVISDSC1 ID which we can then use to extract the MVG and MVS layers from the lookup table `NV_details`. We should also treat 99 as an NA.
+
+```{r}
+# Check the number of raster layers per jurisdiction (take-away all state layers were constructed the same way. I thought so, but I just wanted to make sure.)
+NV_state_layer_counts = c(
+  TAS = nlyr(NV_cube[[grep("^TAS_", names(NV_cube))]]),
+  ACT = nlyr(NV_cube[[grep("^ACT_", names(NV_cube))]]),
+  NSW = nlyr(NV_cube[[grep("^NSW_", names(NV_cube))]]),
+  NT  = nlyr(NV_cube[[grep("^NT_", names(NV_cube))]]),
+  QLD = nlyr(NV_cube[[grep("^QLD_", names(NV_cube))]]),
+  SA  = nlyr(NV_cube[[grep("^SA_", names(NV_cube))]]),
+  WA  = nlyr(NV_cube[[grep("^WA_", names(NV_cube))]]),
+  VIC = nlyr(NV_cube[[grep("^VIC_", names(NV_cube))]])
+)
+
+NV_state_layer_counts
+
+# Identify the NVISDSC1 layers in the complete environmental cube
+grep(
+  "^(TAS|ACT|NSW|NT|QLD|SA|WA|VIC)_2$",
+  names(complete_cube),
+  value = TRUE
+)
+
+# Extract NVISDSC1 layers from the complete environmental cube
+NV_DSC1 = complete_cube[[
+  c("TAS_2", "ACT_2", "NSW_2", "NT_2",
+    "QLD_2", "SA_2", "WA_2", "VIC_2")
+]]
+
+# Combine the eight jurisdictions into one national raster
+NV_DSC1_national = NV_DSC1[[1]]
+
+for (i in 2:nlyr(NV_DSC1)) {
+  NV_DSC1_national = cover(NV_DSC1_national, NV_DSC1[[i]])
+}
+
+names(NV_DSC1_national) = "NVIS_ID"
+
+NV_DSC1_national
+
+# Create a lookup table for converting NVIS_ID to MVG_NUMBER
+NV_MVG_lookup = NV_details %>%
+  select(NVIS_ID, MVG_NUMBER) %>%
+  distinct() %>%
+  filter(!is.na(MVG_NUMBER), MVG_NUMBER != 99)
+
+# Confirm lookup uniqueness
+nrow(NV_MVG_lookup)
+n_distinct(NV_MVG_lookup$NVIS_ID)
+
+# Convert the NVIS_ID raster into an MVG_NUMBER raster
+NV_MVG_national = subst(
+  NV_DSC1_national,
+  from = NV_MVG_lookup$NVIS_ID,
+  to = NV_MVG_lookup$MVG_NUMBER
+)
+
+names(NV_MVG_national) = "NV_MVG"
+
+# Inspect the resulting raster (take-away some of the values do not match the MVG codes. These are likely NVISDSC1 values that match to MVG99 which we excluded from the lookup table. We should convert them to NAs)
+NV_MVG_national
+freq(NV_MVG_national)
+
+# Identify values that are not valid MVG codes
+NV_MVG_freq = freq(NV_MVG_national)
+
+NV_invalid_values = setdiff(
+  NV_MVG_freq$value,
+  unique(NV_MVG_lookup$MVG_NUMBER)
+)
+
+# Replace remaining NVIS identifiers with NA
+NV_MVG_national = subst(
+  NV_MVG_national,
+  from = NV_invalid_values,
+  to = NA
+)
+
+# Inspect the cleaned raster
+freq(NV_MVG_national)
+
+# Calculate the proportion of cells with valid MVG classifications
+NV_MVG_valid_cells = global(!is.na(NV_MVG_national), "sum", na.rm = TRUE)[1, 1]
+
+NV_MVG_total_cells = ncell(NV_MVG_national)
+
+NV_MVG_missing_cells = NV_MVG_total_cells - NV_MVG_valid_cells
+
+data.frame(
+  total_cells = NV_MVG_total_cells,
+  valid_cells = NV_MVG_valid_cells,
+  missing_cells = NV_MVG_missing_cells,
+  percent_valid = 100 * NV_MVG_valid_cells / NV_MVG_total_cells
+)
+```
+
+A lot of cells don't have a valid MVG attribute. Why? Is it possible these are all clustered in a weird area like the desert?
+
+```{r}
+# Create a binary raster indicating MVG coverage
+NV_MVG_coverage = ifel(
+  is.na(NV_MVG_national),
+  0,
+  1
+)
+
+names(NV_MVG_coverage) = "MVG_coverage"
+
+# Aggregate to a coarser resolution for visualization
+NV_MVG_coverage_plot = aggregate(
+  NV_MVG_coverage,
+  fact = 8,
+  fun = mean,
+  na.rm = FALSE
+)
+
+# Convert to a data frame for plotting
+NV_MVG_plot_df = as.data.frame(
+  NV_MVG_coverage_plot,
+  xy = TRUE,
+  na.rm = FALSE
+)
+
+head(NV_MVG_plot_df)
+
+ggplot(
+  NV_MVG_plot_df,
+  aes(x = x, y = y, fill = MVG_coverage)
+) +
+  geom_raster() +
+  coord_equal() +
+  scale_fill_gradient(
+    low = "grey90",
+    high = "darkgreen",
+    limits = c(0, 1),
+    name = "MVG coverage"
+  ) +
+  labs(
+    title = "Spatial coverage of NVIS Major Vegetation Groups",
+    subtitle = "Proportion of original raster cells with an assigned MVG",
+    x = "Easting (m)",
+    y = "Northing (m)"
+  ) +
+  theme_minimal()
+```
+
+The high missingness in the raster is actually mostly ocean. Let's assess how much missing data there is terrestrially using the IBRA raster as a mask.
+
+```{r}
+IBRA_land_mask = complete_cube[["IB_IBRA_ID"]]
+
+NV_MVG_land_coverage = ifel(
+  !is.na(IBRA_land_mask),
+  ifel(!is.na(NV_MVG_national), 1, 0),
+  NA
+)
+
+global(
+  NV_MVG_land_coverage,
+  fun = "mean",
+  na.rm = TRUE
+)
+```
+Yep. Most of the missingness was from the oceans. We are only missing like .11% of terrestrial cells. MVG values are usable!
+
+I think we can say we've finished the audit for NVIS.
+
+```{r}
+## let's check the forest related layers
+FOR_TEN = complete_cube[["FOR_TEN"]]
+
+is.factor(FOR_TEN)
+levels(FOR_TEN)
+freq(FOR_TEN)
+
+## Weird. some labels in the frequency table occur more than once...
+
+# Inspect the raster values
+FOR_values = values(FOR_TEN, mat = FALSE)
+
+table(FOR_values, useNA = "always")
+
+# Inspect the lookup table, if available
+levels(FOR_TEN)
+
+## Where did FOR_TEN come from?
+FOR_TEN = complete_cube[["FOR_TEN"]]
+
+sources(FOR_TEN)
+describe(FOR_TEN)
+```
+Something happened with reading in the fire history data. That is `FOR_TEN`. Let's check where it went wrong and correct it if necessary here.
+
+```{r}
+fire_source = rast("../raw_data/fire/GeoTIFF/fire_for16-21.tif")
+
+nlyr(fire_source)
+names(fire_source)
+sources(fire_source)
+describe(fire_source)
+
+## Woops. I misunderstood the original structure of the fire history raster. I thought it had multiple layers for different years, but it was actually a single band raster and that band was called FOR_TEN.
+
+# Inspect attribute table
+fire_attributes = read.csv(
+  "../raw_data/fire/GeoTIFF/Fire_For16-21_Attributes.csv"
+)
+
+dim(fire_attributes)
+names(fire_attributes)
+head(fire_attributes)
+
+## I see where I got confused. The attribute data has the info from multiple years. It wasn't in separate layers.
+```
+
+In retrospect, The fire history is so short in timescale that it doesn't make sense to include. let's remove it from `complete_cube`.
+
+```{r}
+## Remove fire raster identifier
+complete_cube = complete_cube[[names(complete_cube) != "FOR_TEN"]]
+```
+
+I think we're in the clear to just start extracting data.
+
+```{r}
+# Select all AA and TE layers
+aa_te_layers = names(complete_cube)[
+  startsWith(names(complete_cube), "AA_") |
+  startsWith(names(complete_cube), "TE_")
+]
+
+# Specify the additional layers to extract
+required_layers = c(
+  "IB_IBRA_ID",
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE",
+  "SA_ID_mapsymbol"
+)
+
+# Check that all requested layers exist
+missing_layers = setdiff(required_layers, names(complete_cube))
+
+if (length(missing_layers) > 0) {
+  stop("Missing requested layers: ", paste(missing_layers, collapse = ", "))
+}
+
+# Combine the selected layer names
+selected_layers = c(aa_te_layers, required_layers)
+
+# Extract selected environmental values
+environmental_extraction = terra::extract(
+  complete_cube[[selected_layers]],
+  modeling_points_projected
+)
+
+# Check that extraction rows align with the samples
+stopifnot(
+  nrow(environmental_extraction) == nrow(modeling_samples),
+  all(environmental_extraction$ID == seq_len(nrow(modeling_samples)))
+)
+
+# Remove the extraction ID column
+environmental_values = environmental_extraction[, -1]
+
+# Add sample identifiers
+environmental_values = bind_cols(
+  modeling_samples %>% select(sample_number),
+  environmental_values
+)
+
+# Inspect the result
+dim(environmental_values)
+names(environmental_values)
+head(environmental_values[, 1:8])
+```
+
+```{r}
+# Inspect unique geological-period values
+sort(unique(environmental_values$SA_ID_mapsymbol))
+
+# Summarize the extracted values
+summary(environmental_values$SA_ID_mapsymbol)
+
+# Check how many samples have missing values
+sum(is.na(environmental_values$SA_ID_mapsymbol))
+
+## Rebuild integer mapping
+# read in original soil age raster
+surf_age = terra::vect("../raw_data/soil_age/AUS_GA_2500k_GUPoly_Age.shp")
+
+# inspect
+surf_age
+names(surf_age)
+
+# Rebuild alphabetical integer labels
+mapsymbol_levels = levels(factor(surf_age$mapsymbol))
+
+geo_categories = data.frame(
+  mapsymbol = mapsymbol_levels,
+  integer_label = seq_along(mapsymbol_levels)
+)
+
+# Assign geological midpoint ages in Ma
+geo_categories = geo_categories %>%
+  mutate(
+    clean_label = stringr::str_trim(mapsymbol),
+    age_Ma = case_when(
+      str_starts(clean_label, "-P") |
+        str_detect(clean_label, "- -P") ~ 1500.0,
+      str_starts(clean_label, "A")  ~ 3000.0,
+      str_starts(clean_label, "CP") ~ 328.9,
+      str_starts(clean_label, "C")  ~ 512.1,
+      str_starts(clean_label, "D")  ~ 389.1,
+      str_starts(clean_label, "E")  ~ 44.5,
+      str_starts(clean_label, "J")  ~ 173.2,
+      str_starts(clean_label, "K")  ~ 105.5,
+      str_starts(clean_label, "O")  ~ 464.6,
+      str_starts(clean_label, "P")  ~ 275.4,
+      str_starts(clean_label, "R")  ~ 226.7,
+      str_starts(clean_label, "S")  ~ 431.5,
+      TRUE ~ NA_real_
+    )
+  )
+
+# Inspect the lookup table
+dim(geo_categories)
+head(geo_categories, 20)
+
+# Identify integer labels present at sampling locations
+sampled_labels = sort(unique(
+  environmental_values$SA_ID_mapsymbol[
+    !is.na(environmental_values$SA_ID_mapsymbol)
+  ]
+))
+
+# Check which sampled labels exist in the lookup
+unmatched_labels = setdiff(
+  sampled_labels,
+  geo_categories$integer_label
+)
+
+# Inspect the mapping for sampled labels
+sampled_geo_categories = geo_categories %>%
+  filter(integer_label %in% sampled_labels) %>%
+  select(integer_label, mapsymbol, age_Ma) %>%
+  arrange(integer_label)
+
+# Display results
+sampled_labels
+unmatched_labels
+sampled_geo_categories
+
+# Check sampled geological symbols without an assigned age
+unassigned_age_symbols = sampled_geo_categories %>%
+  filter(is.na(age_Ma))
+
+unassigned_age_symbols
+
+# Convert geological-period integer labels to midpoint ages (Ma)
+environmental_values$SA_geoperiod_age_Ma = geo_categories$age_Ma[
+  match(
+    environmental_values$SA_ID_mapsymbol,
+    geo_categories$integer_label
+  )
+]
+
+# Check the recoded values
+summary(environmental_values$SA_geoperiod_age_Ma)
+
+# Confirm missing values are preserved
+sum(is.na(environmental_values$SA_geoperiod_age_Ma))
+
+# Compare original labels and recoded ages
+environmental_values %>%
+  select(
+    sample_number,
+    SA_ID_mapsymbol,
+    SA_geoperiod_age_Ma
+  ) %>%
+  arrange(SA_ID_mapsymbol)
+
+# Check the number of distinct geological ages
+n_distinct(environmental_values$SA_geoperiod_age_Ma, na.rm = TRUE)
+
+# Check for missing values in both columns
+colSums(is.na(environmental_values[
+  c("SA_ID_mapsymbol", "SA_geoperiod_age_Ma")
+]))
+
+# Remove original integer labels
+environmental_values = environmental_values %>%
+  select(-SA_ID_mapsymbol)
+
+# Rename the geological-age predictor
+names(environmental_values)[
+  names(environmental_values) == "SA_geoperiod_age_Ma"
+] = "SA_geoperiod_Ma"
+
+# Confirm updated dimensions and column names
+dim(environmental_values)
+names(environmental_values)
+```
+## 4. Handle missingness and data types
+
+```{r}
+## Missingness audit of all 28 environmental layers
+missingness_audit = environmental_values %>%
+  select(-sample_number) %>%
+  summarise(
+    across(
+      everything(),
+      ~sum(is.na(.))
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "layer",
+    values_to = "missing"
+  ) %>%
+  mutate(
+    proportion_missing = missing / nrow(environmental_values) * 100
+  ) %>%
+  arrange(desc(proportion_missing))
+
+# Inspect results
+missingness_audit
+```
+
+There's quite a bit of missingness in the IU and veg_mvs31e data. Protected areas make sense since they are probably not mapping a protected area. Let's plot the other layer to see why.
+
+```{r}
+# Plot all 28 selected environmental layers
+for (layer in setdiff(names(environmental_values), "sample_number")) {
+  
+  raster_layer = layer
+  
+  if (layer == "SA_geoperiod_Ma") {
+    raster_layer = "SA_ID_mapsymbol"
+  }
+  
+  terra::plot(
+    complete_cube[[raster_layer]],
+    main = layer
+  )
+}
+```
+Everything looks as expected. NAs in IU layers are meaningful. They represent unprotected areas. TE_Veg_mvs31e_aus1 will be removed because it is actually the MVS labels from an older version of NVIS than we are using now.
+
+```{r}
+# Remove outdated, patchy vegetation predictor
+environmental_values = environmental_values %>%
+  select(-TE_Veg_mvs31e_aus1)
+
+# Label unprotected areas in IU predictors
+IU_layers = c(
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+environmental_values = environmental_values %>%
+  mutate(
+    across(
+      all_of(IU_layers),
+      ~replace_na(as.character(.), "Not protected")
+    )
+  )
+
+# Updated missingness audit
+missingness_audit = environmental_values %>%
+  select(-sample_number) %>%
+  summarise(
+    across(everything(), ~sum(is.na(.)))
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "layer",
+    values_to = "missing"
+  ) %>%
+  mutate(
+    proportion_missing = missing / nrow(environmental_values) * 100
+  ) %>%
+  arrange(desc(proportion_missing))
+
+missingness_audit
+```
+We can handle the small number of missing environmental values during preprocessing. For continuous variables, we can consider median imputation; for categorical variables, we can use an explicit "Unknown" category.
+
+```{r}
+## Audit environmental predictor data types
+predictor_types = data.frame(
+  layer = names(environmental_values),
+  class = sapply(environmental_values, function(x) class(x)[1]),
+  unique_values = sapply(environmental_values, function(x) {
+    dplyr::n_distinct(x, na.rm = TRUE)
+  })
+) %>%
+  filter(layer != "sample_number") %>%
+  arrange(class, layer)
+
+predictor_types
+
+# Define continuous predictors
+continuous_predictors = c(
+  "AA_MAP",
+  "AA_MAT",
+  "AA_avail_P",
+  "AA_elevation",
+  "AA_pH_cacl",
+  "AA_totalP",
+  "AA_total_N",
+  "SA_geoperiod_Ma",
+  "TE_Clim_EAAS",
+  "TE_Clim_rh09ann",
+  "TE_Clim_varan",
+  "TE_Veg_AVHRR_FPAR_Mean",
+  "TE_Veg_Modis_FractCover_Mean_PV",
+  "TE_Veg_NDVI_mean_Q1",
+  "TE_Veg_NDVI_mean_Q2",
+  "TE_Veg_NDVI_mean_Q3",
+  "TE_Veg_NDVI_mean_Q4",
+  "TE_Veg_Persistant_green_Veg"
+)
+
+# Define categorical predictors
+categorical_predictors = c(
+  "IB_IBRA_ID",
+  "TE_Soil_ASC",
+  "TE_Soil_Atlas",
+  "TE_Soil_GenericSoilGroups",
+  "TE_Veg_landuse_18class",
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+# Verify predictor classification
+all_predictors = setdiff(
+  names(environmental_values),
+  "sample_number"
+)
+
+# Check for missing or unclassified predictors
+unclassified_predictors = setdiff(
+  all_predictors,
+  c(continuous_predictors, categorical_predictors)
+)
+
+# Check for duplicated classifications
+duplicated_predictors = intersect(
+  continuous_predictors,
+  categorical_predictors
+)
+
+# Check group sizes
+cat("Total predictors:", length(all_predictors), "\n")
+cat("Continuous:", length(continuous_predictors), "\n")
+cat("Categorical:", length(categorical_predictors), "\n")
+cat("Unclassified:", length(unclassified_predictors), "\n")
+cat("Duplicated:", length(duplicated_predictors), "\n")
+
+unclassified_predictors
+duplicated_predictors
+```
+
+No missing predictors. Data types are correctly identified as continuous or categorical.
+
+## 5. Prepare data for input into neural networks
+
+```{r}
+## Response matrix
+# Verify sample alignment
+stopifnot(
+  identical(
+    modeling_samples$sample_number,
+    environmental_values$sample_number
+  )
+)
+
+# Prepare shared AMF response matrix
+Y = modeling_samples %>%
+  select(-sample_number, -latitude, -longitude)
+
+# Check dimensions and response values
+dim(Y)
+summary(as.vector(as.matrix(Y)))
+```
+
+```{r}
+# Check projected point coordinates
+crs(modeling_points_projected)
+
+# Extract projected coordinates
+projected_coords = terra::crds(modeling_points_projected)
+
+# Create projected sample coordinate table
+sample_coordinates_projected = data.frame(
+  sample_number = modeling_samples$sample_number,
+  x = projected_coords[, 1],
+  y = projected_coords[, 2]
+)
+
+# Check dimensions and missing values
+dim(sample_coordinates_projected)
+colSums(is.na(sample_coordinates_projected))
+head(sample_coordinates_projected)
+```
+```{r}
+## Establish spatial cross-validation set-up to be shared between MLP and CNN
+# Identify unique sampling locations
+unique_locations = sample_coordinates_projected %>%
+  distinct(x, y) %>%
+  mutate(location_id = row_number())
+
+# Assign unique locations to five spatial clusters
+set.seed(123)
+
+spatial_clusters = stats::kmeans(
+  unique_locations %>% select(x, y) %>% as.matrix(),
+  centers = 5,
+  nstart = 50
+)
+
+# Attach cluster assignments to unique locations
+unique_locations$fold = spatial_clusters$cluster
+
+# Map fold assignments back to all samples
+sample_folds = sample_coordinates_projected %>%
+  left_join(
+    unique_locations %>% select(x, y, fold),
+    by = c("x", "y")
+  )
+
+# Check fold sizes
+table(sample_folds$fold)
+
+# Check that every sample received a fold
+sum(is.na(sample_folds$fold))
+
+# Confirm identical coordinates share the same fold
+sample_folds %>%
+  group_by(x, y) %>%
+  summarise(n_folds = n_distinct(fold), .groups = "drop") %>%
+  count(n_folds)
+```
+```{r}
+## Check how well the five folds cover the 147 VTs
+# Prepare response data with spatial fold assignments
+Y_columns = colnames(Y)
+
+folded_Y = sample_folds %>%
+  select(sample_number, fold) %>%
+  inner_join(
+    bind_cols(
+      sample_number = modeling_samples$sample_number,
+      as.data.frame(Y)
+    ),
+    by = "sample_number"
+  )
+
+# Count VT presences within each fold
+fold_Y_counts = folded_Y %>%
+  group_by(fold) %>%
+  summarise(
+    across(all_of(Y_columns), ~sum(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+# Summarise response distribution across folds
+fold_summary = fold_Y_counts %>%
+  mutate(
+    total_presences = rowSums(across(all_of(Y_columns))),
+    VTs_without_presences = rowSums(
+      across(all_of(Y_columns), ~.x == 0)
+    ),
+    VTs_with_1_to_4_presences = rowSums(
+      across(all_of(Y_columns), ~.x >= 1 & .x <= 4)
+    )
+  ) %>%
+  left_join(
+    sample_folds %>% count(fold, name = "n_samples"),
+    by = "fold"
+  ) %>%
+  select(
+    fold,
+    n_samples,
+    total_presences,
+    VTs_without_presences,
+    VTs_with_1_to_4_presences
+  ) %>%
+  arrange(fold)
+
+fold_summary
+```
+Five-fold split looks good. Up to a fifth of the rare taxa only have 1-4 presences which might make it hard to evaluate, but I think this is okay for now.
+
+```{r}
+## Save spatial fold assignments
+write.csv(
+  sample_folds,
+  "../processed_data/spatial_folds.csv",
+  row.names = FALSE
+)
+```
+
+```{r}
+## Prepare MLP predictor table
+X_MLP_raw = environmental_values %>%
+  select(
+    sample_number,
+    all_of(continuous_predictors),
+    all_of(categorical_predictors)
+  )
+
+# Verify dimensions and sample alignment
+dim(X_MLP_raw)
+
+stopifnot(
+  identical(
+    X_MLP_raw$sample_number,
+    modeling_samples$sample_number
+  )
+)
+
+# Check predictor classes
+sapply(
+  X_MLP_raw %>% select(-sample_number),
+  class
+)
+
+# Count missing values by predictor
+MLP_missingness = X_MLP_raw %>%
+  select(-sample_number) %>%
+  summarise(
+    across(
+      everything(),
+      ~sum(is.na(.))
+    )
+  ) %>%
+  tidyr::pivot_longer(
+    cols = everything(),
+    names_to = "predictor",
+    values_to = "missing"
+  ) %>%
+  mutate(
+    percent_missing = round(missing / nrow(X_MLP_raw) * 100, 2)
+  ) %>%
+  filter(missing > 0) %>%
+  arrange(desc(missing))
+
+MLP_missingness
+
+# Summarise categorical predictor levels to see how many categories there are and if any only occur once
+categorical_summary = data.frame(
+  predictor = categorical_predictors,
+  n_levels = sapply(categorical_predictors, function(v) {
+    x = as.character(X_MLP_raw[[v]])
+    dplyr::n_distinct(x, na.rm = TRUE)
+  }),
+  missing = sapply(categorical_predictors, function(v) {
+    sum(is.na(X_MLP_raw[[v]]))
+  }),
+  singleton_levels = sapply(categorical_predictors, function(v) {
+    x = as.character(X_MLP_raw[[v]])
+    sum(table(x) == 1)
+  })
+)
+
+categorical_summary
+```
+
+For the MLP:
+1. Keep all observed categorical levels, including singletons.
+2. Use one-hot encoding for the categorical predictors.
+3. Fit the category vocabulary using each training fold only.
+4. Map previously unseen validation categories to an "Unknown" representation.
+5. Apply regularisation to the neural network to reduce overfitting.
+
+The reason why I'm suggesting this is because singletons in the AusAMF dataset might still be biologically meaningful (e.g., endemism). Collapsing rare habitats into an other category might get rid of biologically meaningful data.
+
+```{r}
+# Create training and validation indices for each fold
+fold_indices = lapply(1:5, function(i) {
+
+  list(
+    train_idx = which(sample_folds$fold != i),
+    val_idx = which(sample_folds$fold == i)
+  )
+
+})
+
+# Check sample counts for each fold
+fold_index_summary = data.frame(
+  fold = 1:5,
+  n_train = sapply(fold_indices, function(x) length(x$train_idx)),
+  n_val = sapply(fold_indices, function(x) length(x$val_idx))
+)
+
+fold_index_summary
+
+# Confirm every sample is used for validation exactly once
+validation_counts = unlist(
+  lapply(fold_indices, function(x) x$val_idx)
+)
+
+table(validation_counts) #take-away: all samples only occur in validation once
+```
+
+For continuous data, impute missing data based on median, center the data, and scale it. All of this must only occur within each of the training folds to prevent leakage into the validation data.
+```{r}
+# Prepare continuous predictors separately for each fold
+fold_continuous = lapply(1:5, function(i) {
+
+  train_idx = fold_indices[[i]]$train_idx
+  val_idx = fold_indices[[i]]$val_idx
+
+  X_train = X_MLP_raw[train_idx, continuous_predictors, drop = FALSE]
+  X_val = X_MLP_raw[val_idx, continuous_predictors, drop = FALSE]
+
+  # Calculate training-set medians for imputation
+  medians = sapply(X_train, median, na.rm = TRUE)
+
+  # Impute missing values using training-set medians
+  for (j in seq_along(continuous_predictors)) {
+
+    predictor = continuous_predictors[j]
+
+    X_train[[predictor]][is.na(X_train[[predictor]])] = medians[j]
+    X_val[[predictor]][is.na(X_val[[predictor]])] = medians[j]
+
+  }
+
+  # Calculate training-set means and standard deviations
+  means = sapply(X_train, mean)
+  sds = sapply(X_train, sd)
+
+  # Prevent division by zero for predictors with zero variance
+  sds[is.na(sds) | sds == 0] = 1
+
+  # Standardize using training-set statistics
+  X_train_scaled = scale(
+    X_train,
+    center = means,
+    scale = sds
+  )
+
+  X_val_scaled = scale(
+    X_val,
+    center = means,
+    scale = sds
+  )
+
+  # Return processed data and preprocessing statistics
+  list(
+    X_train = as.matrix(X_train_scaled),
+    X_val = as.matrix(X_val_scaled),
+    medians = medians,
+    means = means,
+    sds = sds
+  )
+
+})
+
+# Check dimensions for each fold
+continuous_summary = data.frame(
+  fold = 1:5,
+  n_train = sapply(fold_continuous, function(x) nrow(x$X_train)),
+  n_val = sapply(fold_continuous, function(x) nrow(x$X_val)),
+  n_predictors = sapply(fold_continuous, function(x) ncol(x$X_train))
+)
+
+continuous_summary
+```
+One-hot encoding of categorical variables. To prevent data leakage and not introduce novel environments from the perspective of the training folds, categories only found in the validation fold will be labeled as "Unknown"
+```{r}
+# Prepare categorical predictors separately for each fold
+fold_categorical = lapply(1:5, function(i) {
+
+  train_idx = fold_indices[[i]]$train_idx
+  val_idx = fold_indices[[i]]$val_idx
+
+  X_train = X_MLP_raw[train_idx, categorical_predictors, drop = FALSE]
+  X_val = X_MLP_raw[val_idx, categorical_predictors, drop = FALSE]
+
+  # Store encoded matrices and category vocabularies
+  train_matrices = list()
+  val_matrices = list()
+  vocabularies = list()
+
+  for (predictor in categorical_predictors) {
+
+    # Convert values to character
+    train_values = as.character(X_train[[predictor]])
+    val_values = as.character(X_val[[predictor]])
+
+    # Represent missing values as Unknown
+    train_values[is.na(train_values)] = "Unknown"
+    val_values[is.na(val_values)] = "Unknown"
+
+    # Define category levels using training data only
+    levels_train = sort(unique(train_values))
+
+    # Include Unknown to accommodate unseen validation categories
+    if (!"Unknown" %in% levels_train) {
+      levels_train = c(levels_train, "Unknown")
+    }
+
+    # Map validation categories absent from training to Unknown
+    val_values[!val_values %in% levels_train] = "Unknown"
+
+    # Create training one-hot matrix
+    train_matrix = matrix(
+      0,
+      nrow = length(train_values),
+      ncol = length(levels_train)
+    )
+
+    train_matrix[cbind(
+      seq_along(train_values),
+      match(train_values, levels_train)
+    )] = 1
+
+    # Create validation one-hot matrix using the same levels
+    val_matrix = matrix(
+      0,
+      nrow = length(val_values),
+      ncol = length(levels_train)
+    )
+
+    val_matrix[cbind(
+      seq_along(val_values),
+      match(val_values, levels_train)
+    )] = 1
+
+    # Assign unique column names
+    column_names = paste0(
+      predictor,
+      "_level_",
+      seq_along(levels_train)
+    )
+
+    colnames(train_matrix) = column_names
+    colnames(val_matrix) = column_names
+
+    # Store results
+    train_matrices[[predictor]] = train_matrix
+    val_matrices[[predictor]] = val_matrix
+    vocabularies[[predictor]] = levels_train
+
+  }
+
+  list(
+    X_train = do.call(cbind, train_matrices),
+    X_val = do.call(cbind, val_matrices),
+    vocabularies = vocabularies
+  )
+
+})
+
+# Check categorical encoding dimensions
+categorical_summary = data.frame(
+  fold = 1:5,
+  n_train = sapply(fold_categorical, function(x) nrow(x$X_train)),
+  n_val = sapply(fold_categorical, function(x) nrow(x$X_val)),
+  n_predictors = sapply(fold_categorical, function(x) ncol(x$X_train))
+)
+
+categorical_summary
+```
+
+Verify row order is maintained. This will be critical for mapping predictor and response data.
+
+```{r}
+# Verify sample alignment
+sample_alignment_check = identical(
+  X_MLP_raw$sample_number,
+  sample_folds$sample_number
+)
+
+sample_alignment_check
+
+# Check dimensions and response alignment
+dim(X_MLP_raw)
+dim(Y)
+dim(sample_folds)
+```
+
+Everything looks aligned and the data is ready for merging. Combine continuous and categorical matrices into a single dataset for each fold.
+```{r}
+# Combine continuous and categorical predictors for each fold
+fold_data = lapply(1:5, function(i) {
+
+  # Combine training predictors
+  X_train = cbind(
+    fold_continuous[[i]]$X_train,
+    fold_categorical[[i]]$X_train
+  )
+
+  # Combine validation predictors
+  X_val = cbind(
+    fold_continuous[[i]]$X_val,
+    fold_categorical[[i]]$X_val
+  )
+
+  # Extract aligned response matrices
+  Y_train = as.matrix(Y[fold_indices[[i]]$train_idx, ])
+  Y_val = as.matrix(Y[fold_indices[[i]]$val_idx, ])
+
+  # Return fold datasets
+  list(
+    X_train = X_train,
+    X_val = X_val,
+    Y_train = Y_train,
+    Y_val = Y_val
+  )
+
+})
+
+# Summarize final fold dimensions
+fold_data_summary = data.frame(
+  fold = 1:5,
+  n_train = sapply(fold_data, function(x) nrow(x$X_train)),
+  n_val = sapply(fold_data, function(x) nrow(x$X_val)),
+  n_predictors = sapply(fold_data, function(x) ncol(x$X_train)),
+  n_taxa = sapply(fold_data, function(x) ncol(x$Y_train))
+)
+
+fold_data_summary
+```
+Check for wonky data. Things like NAs, infinities, missing values, etc.
+
+```{r}
+# Check predictor matrices for missing and non-finite values
+fold_quality_check = data.frame(
+  fold = 1:5,
+  train_NA = sapply(fold_data, function(x) sum(is.na(x$X_train))),
+  val_NA = sapply(fold_data, function(x) sum(is.na(x$X_val))),
+  train_nonfinite = sapply(fold_data, function(x) sum(!is.finite(x$X_train))),
+  val_nonfinite = sapply(fold_data, function(x) sum(!is.finite(x$X_val))),
+  matching_columns = sapply(fold_data, function(x) {
+    identical(colnames(x$X_train), colnames(x$X_val))
+  }),
+  train_Y_NA = sapply(fold_data, function(x) sum(is.na(x$Y_train))),
+  val_Y_NA = sapply(fold_data, function(x) sum(is.na(x$Y_val)))
+)
+
+fold_quality_check
+```
+Looks good! No missing data, no infinities, no NAs, columns match.
+
+```{r}
+# Save preprocessed MLP datasets
+saveRDS(
+  fold_data,
+  "../processed_data/MLP_fold_data.rds"
+)
+
+# Save preprocessing information
+saveRDS(
+  list(
+    continuous = fold_continuous,
+    categorical = fold_categorical,
+    fold_indices = fold_indices
+  ),
+  "../processed_data/MLP_preprocessing.rds"
+)
+```
+
+Okay! MLP inputs are saved. Let's move onto the CNNs.
+
+The preparation will follow these principles:
+1. Use the same 610 sampling locations and 147 response taxa.
+2. Use the existing five spatial folds without changing their assignments.
+3. Extract a square raster patch centred on each sampling location.
+4. Keep all environmental layers aligned across patches.
+5. Handle continuous and categorical raster layers appropriately.
+6. Avoid using information from validation samples to fit preprocessing transformations.
+
+```{r}
+# Inspect the environmental raster cube
+nlyr(complete_cube)
+dim(complete_cube)
+names(complete_cube)
+res(complete_cube)
+crs(complete_cube)
+ext(complete_cube)
+
+# Inspect projected sampling coordinates
+head(sample_coordinates_projected)
+summary(sample_coordinates_projected[, c("x", "y")])
+
+# Confirm the number of sampling locations
+nrow(sample_coordinates_projected)
+
+# Confirm that the sampling coordinates use the raster CRS
+same.crs(
+  complete_cube,
+  vect(
+    sample_coordinates_projected,
+    geom = c("x", "y"),
+    crs = "EPSG:3577"
+  )
+)
+```
+Woops. The conversion of the soil age data was not done on the raster cube. Before continuing, let's check which of our variables are missing from the `complete_cube` dataset.
+
+```{r}
+# Check which selected predictors are available in the raster cube
+cnn_predictor_check = data.frame(
+  predictor = c(continuous_predictors, categorical_predictors),
+  type = c(
+    rep("Continuous", length(continuous_predictors)),
+    rep("Categorical", length(categorical_predictors))
+  ),
+  in_cube = c(
+    continuous_predictors,
+    categorical_predictors
+  ) %in% names(complete_cube)
+)
+
+cnn_predictor_check
+
+# Identify predictors that need to be created or added
+setdiff(
+  c(continuous_predictors, categorical_predictors),
+  names(complete_cube)
+)
+
+# Define CNN raster predictors currently available
+cnn_raster_predictors = c(
+  continuous_predictors,
+  categorical_predictors
+)
+
+cnn_raster_predictors = setdiff(
+  cnn_raster_predictors,
+  "SA_geoperiod_Ma"
+)
+
+# Create CNN environmental raster
+cnn_cube = complete_cube[[cnn_raster_predictors]]
+
+# Check raster dimensions and layer names
+dim(cnn_cube)
+names(cnn_cube)
+```
+We need to make sure the categorical values are treated as actual categories and not numbers.
+
+```{r}
+# Inspect categorical raster data types
+cnn_categorical_types = data.frame(
+  predictor = categorical_predictors,
+  datatype = sapply(categorical_predictors, function(x) {
+    datatype(cnn_cube[[x]])
+  })
+)
+
+cnn_categorical_types
+
+# Inspect the number of unique values in each categorical layer
+cnn_categorical_levels = sapply(categorical_predictors, function(x) {
+  length(unique(values(cnn_cube[[x]], mat = FALSE)))
+})
+
+cnn_categorical_levels
+```
+The soil atlas has a lot of categories but that was a decision from those that created the soil atlas. We will treat it as categorical for now, but we should consider converting it to a distance matrix.
+
+```{r}
+## Build and inspect CNN predictor cube
+# Define raster predictors for CNN
+cnn_raster_predictors = c(
+  continuous_predictors,
+  categorical_predictors
+)
+
+# Soil age is a derived sample-level variable, not a raster layer
+cnn_raster_predictors = setdiff(
+  cnn_raster_predictors,
+  "SA_geoperiod_Ma"
+)
+
+# Extract CNN predictor layers
+cnn_cube = complete_cube[[cnn_raster_predictors]]
+
+# Inspect raster dimensions and resolution
+dim(cnn_cube)
+res(cnn_cube)
+crs(cnn_cube)
+names(cnn_cube)
+
+# Confirm all requested predictors are present
+stopifnot(
+  all(cnn_raster_predictors %in% names(cnn_cube))
+)
+
+# Confirm sample coordinates are in the raster CRS
+stopifnot(
+  same.crs(cnn_cube, modeling_points_projected)
+)
+```
+For a patch size, let's use 33x33 pixels which is about 28.1 km. This seems reasonable to have a lot of data for a continental scale prediction in a patch.
+
+```{r}
+## Defining patch extraction
+# Define CNN patch dimensions
+patch_size = 33
+patch_radius = (patch_size - 1) / 2
+
+# Extract projected sample coordinates
+sample_coordinates_projected = crds(
+  modeling_points_projected
+)
+
+# Extract raster cell numbers for sample locations
+sample_cells = cellFromXY(
+  cnn_cube,
+  sample_coordinates_projected
+)
+
+# Check that all sample locations fall within the raster
+stopifnot(
+  !anyNA(sample_cells)
+)
+
+# Calculate row and column positions
+sample_rows_cols = rowColFromCell(
+  cnn_cube,
+  sample_cells
+)
+
+# Check patch boundaries
+patch_boundaries = data.frame(
+  row_min = sample_rows_cols[, 1] - patch_radius,
+  row_max = sample_rows_cols[, 1] + patch_radius,
+  col_min = sample_rows_cols[, 2] - patch_radius,
+  col_max = sample_rows_cols[, 2] + patch_radius
+)
+
+# Identify patches extending beyond the raster
+outside_patches = (
+  patch_boundaries$row_min < 1 |
+  patch_boundaries$row_max > nrow(cnn_cube) |
+  patch_boundaries$col_min < 1 |
+  patch_boundaries$col_max > ncol(cnn_cube)
+)
+
+table(outside_patches)
+```
+No patches are outside of bounds.
+
+```{r}
+## Check missingness within patches
+# Check missing values in a sample of patches
+test_samples = seq_len(min(10, nrow(sample_coordinates_projected)))
+
+test_patch_missing = lapply(test_samples, function(i) {
+
+  row_start = sample_rows_cols[i, 1] - patch_radius
+  row_end = sample_rows_cols[i, 1] + patch_radius
+
+  col_start = sample_rows_cols[i, 2] - patch_radius
+  col_end = sample_rows_cols[i, 2] + patch_radius
+
+  patch = crop(
+    cnn_cube,
+    ext(
+      xmin(cnn_cube) + (col_start - 1) * res(cnn_cube)[1],
+      xmin(cnn_cube) + col_end * res(cnn_cube)[1],
+      ymax(cnn_cube) - row_end * res(cnn_cube)[2],
+      ymax(cnn_cube) - (row_start - 1) * res(cnn_cube)[2]
+    ),
+    snap = "near"
+  )
+
+  values_patch = values(patch)
+
+  data.frame(
+    sample = i,
+    missing_values = sum(is.na(values_patch)),
+    total_values = length(values_patch),
+    missing_percent = mean(is.na(values_patch)) * 100
+  )
+})
+
+test_patch_missing = do.call(rbind, test_patch_missing)
+
+test_patch_missing
+```
+There is quite a bit of missingness in patches although consistent.
+
+```{r}
+## Identify which predictors have missing values
+# Initialise missing-value summary
+missing_by_layer = matrix(
+  0,
+  nrow = length(test_samples),
+  ncol = nlyr(cnn_cube),
+  dimnames = list(NULL, names(cnn_cube))
+)
+
+# Calculate missing values for each predictor in each patch
+for (i in test_samples) {
+
+  row_start = sample_rows_cols[i, 1] - patch_radius
+  row_end = sample_rows_cols[i, 1] + patch_radius
+
+  col_start = sample_rows_cols[i, 2] - patch_radius
+  col_end = sample_rows_cols[i, 2] + patch_radius
+
+  patch = crop(
+    cnn_cube,
+    ext(
+      xmin(cnn_cube) + (col_start - 1) * res(cnn_cube)[1],
+      xmin(cnn_cube) + col_end * res(cnn_cube)[1],
+      ymax(cnn_cube) - row_end * res(cnn_cube)[2],
+      ymax(cnn_cube) - (row_start - 1) * res(cnn_cube)[2]
+    ),
+    snap = "near"
+  )
+
+  patch_values = values(patch)
+
+  missing_by_layer[i, ] = colSums(is.na(patch_values))
+}
+
+# Summarise missingness by predictor
+missing_layer_summary = data.frame(
+  predictor = names(cnn_cube),
+  missing_values = colSums(missing_by_layer),
+  total_values = length(test_samples) * patch_size^2,
+  missing_percent = colSums(missing_by_layer) /
+    (length(test_samples) * patch_size^2) * 100
+)
+
+# Sort by missingness
+missing_layer_summary = missing_layer_summary[
+  order(-missing_layer_summary$missing_percent),
+]
+
+missing_layer_summary
+```
+Missingness is concentrated in IU layers which makes sense. Missingness here is meaningful. It means "Not protected".
+
+Some of the layers have a bit of missingness. Let's check if it's scattered throughout the continent (i.e., across samples) or systematically missing.
+
+```{r}
+# Summarise missingness excluding protected-area predictors
+environmental_layers = setdiff(
+  names(cnn_cube),
+  c("IU_ID_TYPE", "IU_ID_MGT_PLAN", "IU_ID_ZONE_TYPE")
+)
+
+environmental_missing = missing_by_layer[
+  ,
+  environmental_layers,
+  drop = FALSE
+]
+
+# Calculate missingness per sample
+missing_per_sample = data.frame(
+  sample = test_samples,
+  missing_values = rowSums(environmental_missing),
+  total_values = length(environmental_layers) * patch_size^2
+)
+
+missing_per_sample$missing_percent = (
+  missing_per_sample$missing_values /
+    missing_per_sample$total_values
+) * 100
+
+missing_per_sample
+```
+Missingness in continuous variables seem scattered and are negligible.
+
+Let's repeat the process for all 610 samples.
+
+```{r}
+# Identify protected-area and environmental predictors
+protected_layers = c(
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+environmental_layers = setdiff(
+  names(cnn_cube),
+  protected_layers
+)
+
+# Initialise missingness matrix for all samples and predictors
+missing_by_layer_all = matrix(
+  0,
+  nrow = length(test_samples) + (nrow(modeling_points_projected) - length(test_samples)),
+  ncol = nlyr(cnn_cube),
+  dimnames = list(NULL, names(cnn_cube))
+)
+
+# Extract each sample patch and count missing values
+for (i in seq_len(nrow(sample_rows_cols))) {
+
+  row_start = sample_rows_cols[i, 1] - patch_radius
+  row_end = sample_rows_cols[i, 1] + patch_radius
+
+  col_start = sample_rows_cols[i, 2] - patch_radius
+  col_end = sample_rows_cols[i, 2] + patch_radius
+
+  patch = crop(
+    cnn_cube,
+    ext(
+      xmin(cnn_cube) + (col_start - 1) * res(cnn_cube)[1],
+      xmin(cnn_cube) + col_end * res(cnn_cube)[1],
+      ymax(cnn_cube) - row_end * res(cnn_cube)[2],
+      ymax(cnn_cube) - (row_start - 1) * res(cnn_cube)[2]
+    ),
+    snap = "near"
+  )
+
+  patch_values = values(patch)
+
+  missing_by_layer_all[i, ] = colSums(is.na(patch_values))
+}
+
+# Summarise missingness by predictor
+missing_layer_summary_all = data.frame(
+  predictor = names(cnn_cube),
+  missing_values = colSums(missing_by_layer_all),
+  total_values = nrow(sample_rows_cols) * patch_size^2,
+  missing_percent = colSums(missing_by_layer_all) /
+    (nrow(sample_rows_cols) * patch_size^2) * 100
+)
+
+missing_layer_summary_all = missing_layer_summary_all[
+  order(-missing_layer_summary_all$missing_percent),
+]
+
+# Summarise environmental missingness by sample
+missing_sample_summary_all = data.frame(
+  sample = seq_len(nrow(sample_rows_cols)),
+  environmental_missing = rowSums(
+    missing_by_layer_all[, environmental_layers, drop = FALSE]
+  ),
+  protected_area_missing = rowSums(
+    missing_by_layer_all[, protected_layers, drop = FALSE]
+  )
+)
+
+missing_sample_summary_all$environmental_missing_percent = (
+  missing_sample_summary_all$environmental_missing /
+    (length(environmental_layers) * patch_size^2)
+) * 100
+
+# Inspect results
+missing_layer_summary_all
+summary(missing_sample_summary_all$environmental_missing_percent)
+```
+There is more missingness in the full dataset than just the 10 test samples. Also, the big difference in median and mean missingness suggests that it's a few outliers that are missing bigtime.
+
+```{r}
+## Identify problem samples
+# Sort samples by environmental missingness
+missing_sample_summary_all = missing_sample_summary_all[
+  order(
+    -missing_sample_summary_all$environmental_missing_percent
+  ),
+]
+
+# Inspect the 20 samples with the most missingness
+head(missing_sample_summary_all, 20)
+
+# Count samples exceeding different missingness thresholds
+c(
+  greater_than_0 = sum(
+    missing_sample_summary_all$environmental_missing_percent > 0
+  ),
+  greater_than_1 = sum(
+    missing_sample_summary_all$environmental_missing_percent > 1
+  ),
+  greater_than_5 = sum(
+    missing_sample_summary_all$environmental_missing_percent > 5
+  ),
+  greater_than_10 = sum(
+    missing_sample_summary_all$environmental_missing_percent > 10
+  ),
+  greater_than_50 = sum(
+    missing_sample_summary_all$environmental_missing_percent > 50
+  ),
+  equal_to_100 = sum(
+    missing_sample_summary_all$environmental_missing_percent == 100
+  )
+)
+```
+Visualize the 10 most affected points just to see if there is any data processing wonkyness.
+
+```{r}
+# Identify the 10 samples with the most environmental missingness
+most_affected_samples = head(
+  missing_sample_summary_all$sample,
+  10
+)
+
+most_affected_samples
+
+# Set the continuous predictor to inspect
+plot_layer = "AA_MAP"
+
+# Extract original geographic coordinates
+sample_coordinates_geographic = crds(modeling_points)
+
+# Projected coordinates for plotting over cnn_cube
+sample_coordinates_projected = crds(modeling_points_projected)
+
+# Convert the coordinates to the projected CRS of cnn_cube
+sample_coordinates_projected = crds(
+  modeling_points_projected
+)
+
+# Plot the ten most affected patches
+par(mfrow = c(2, 5), mar = c(2, 2, 3, 4))
+
+for (i in most_affected_samples) {
+
+  row_start = sample_rows_cols[i, 1] - patch_radius
+  row_end = sample_rows_cols[i, 1] + patch_radius
+
+  col_start = sample_rows_cols[i, 2] - patch_radius
+  col_end = sample_rows_cols[i, 2] + patch_radius
+
+  patch = crop(
+    cnn_cube[[plot_layer]],
+    ext(
+      xmin(cnn_cube) + (col_start - 1) * res(cnn_cube)[1],
+      xmin(cnn_cube) + col_end * res(cnn_cube)[1],
+      ymax(cnn_cube) - row_end * res(cnn_cube)[2],
+      ymax(cnn_cube) - (row_start - 1) * res(cnn_cube)[2]
+    ),
+    snap = "near"
+  )
+
+  plot(
+    patch,
+    main = paste0(
+      "Sample ", i, "\n",
+      round(
+        missing_sample_summary_all$environmental_missing_percent[
+          missing_sample_summary_all$sample == i
+        ],
+        1
+      ),
+      "% missing"
+    ),
+    axes = FALSE
+  )
+
+  points(
+    sample_coordinates_projected[i, 1],
+    sample_coordinates_projected[i, 2],
+    pch = 4,
+    col = "red",
+    cex = 1.5,
+    lwd = 2
+  )
+}
+
+par(mfrow = c(1, 1))
+```
+Let's do an imputation strategy on the whole map and keep a binary mask to identify which pixels were and were not imputed.
+
+```{r}
+# Define predictor groups
+continuous_raster_layers = setdiff(
+  continuous_predictors,
+  "SA_geoperiod_Ma"
+)
+
+categorical_raster_layers = categorical_predictors
+
+protected_layers = c(
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+environmental_categorical_layers = setdiff(
+  categorical_raster_layers,
+  protected_layers
+)
+
+# Retain all 610 samples for CNN extraction
+cnn_sample_indices = seq_len(nrow(sample_rows_cols))
+
+stopifnot(length(cnn_sample_indices) == 610)
+
+# Preserve original raster cube
+cnn_cube_original = cnn_cube
+
+# Initialise imputed raster cube
+cnn_cube_imputed = cnn_cube
+
+# Initialise binary imputation masks
+cnn_imputation_mask = cnn_cube
+
+# Set all mask values to zero
+values(cnn_imputation_mask) = 0
+```
+```{r}
+# Define inverse-distance weighting for continuous predictors
+idw_window = function(x) {
+
+  centre = 5
+
+  if (!is.na(x[centre])) {
+    return(x[centre])
+  }
+
+  valid = which(!is.na(x))
+
+  if (length(valid) == 0) {
+    return(NA_real_)
+  }
+
+  # Calculate distances from the central cell
+  positions = expand.grid(
+    row = -1:1,
+    col = -1:1
+  )
+
+  distances = sqrt(
+    positions$row[valid]^2 +
+      positions$col[valid]^2
+  )
+
+  weights = 1 / distances^2
+
+  sum(x[valid] * weights) / sum(weights)
+}
+
+# Define nearest-neighbour assignment for categorical predictors
+nearest_window = function(x) {
+
+  centre = 5
+
+  if (!is.na(x[centre])) {
+    return(x[centre])
+  }
+
+  valid = which(!is.na(x))
+
+  if (length(valid) == 0) {
+    return(NA_real_)
+  }
+
+  positions = expand.grid(
+    row = -1:1,
+    col = -1:1
+  )
+
+  distances = sqrt(
+    positions$row[valid]^2 +
+      positions$col[valid]^2
+  )
+
+  x[valid[which.min(distances)]]
+}
+```
+
+```{r}
+# Define output directories
+imputed_dir = "../processed_data/CNN_imputed"
+mask_dir = "../processed_data/CNN_imputation_masks"
+
+dir.create(imputed_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(mask_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Define raster writing options
+write_options = list(
+  gdal = c("COMPRESS=LZW", "BIGTIFF=YES")
+)
+
+# Process each predictor layer independently
+for (layer_name in names(cnn_cube)) {
+
+  message("Processing layer: ", layer_name)
+
+  # Read original raster layer
+  current = cnn_cube[[layer_name]]
+
+  # Create binary mask from original missingness
+  mask = ifel(is.na(current), 1, 0)
+
+  # Handle protected-area layers
+  if (layer_name %in% protected_layers) {
+
+    not_protected_code = global(
+      current,
+      "min",
+      na.rm = TRUE
+    )[1, 1] - 1
+
+    current = ifel(
+      is.na(current),
+      not_protected_code,
+      current
+    )
+
+  } else {
+
+    # Select interpolation function
+    if (layer_name %in% continuous_raster_layers) {
+      interpolation_function = idw_window
+    } else {
+      interpolation_function = nearest_window
+    }
+
+    # Iteratively fill missing cells
+    for (iteration in seq_len(20)) {
+
+      missing_before = global(
+        is.na(current),
+        "sum",
+        na.rm = TRUE
+      )[1, 1]
+
+      if (missing_before == 0) {
+        break
+      }
+
+      candidate = focal(
+        current,
+        w = matrix(1, 3, 3),
+        fun = interpolation_function,
+        na.policy = "only",
+        fillvalue = NA
+      )
+
+      current = ifel(
+        is.na(current),
+        candidate,
+        current
+      )
+
+      missing_after = global(
+        is.na(current),
+        "sum",
+        na.rm = TRUE
+      )[1, 1]
+
+      message(
+        "  Iteration ", iteration,
+        ": ", missing_after, " missing cells remaining"
+      )
+
+      if (missing_after == missing_before) {
+        break
+      }
+    }
+  }
+
+  # Save imputed raster
+  writeRaster(
+    current,
+    filename = file.path(
+      imputed_dir,
+      paste0(layer_name, ".tif")
+    ),
+    overwrite = TRUE,
+    wopt = write_options
+  )
+
+  # Save original missingness mask
+  writeRaster(
+    mask,
+    filename = file.path(
+      mask_dir,
+      paste0(layer_name, "_mask.tif")
+    ),
+    overwrite = TRUE,
+    wopt = write_options
+  )
+
+  # Release temporary objects
+  rm(current, mask)
+
+  if (exists("candidate")) {
+    rm(candidate)
+  }
+
+  gc()
+}
+```
+
+## 5.5 Picking up after batch job
+
+The above imputation method takes a long time. So, you can run from here down to continue the CNN preparation.
+
+```{r}
+library(terra)
+library(sf)
+library(tidyterra)
+library(dplyr)
+library(ggplot2)
+library(stringr)
+```
+
+```{r}
+#Rorqual does not have internet access on the node I need, so I saved the tif grid for conversion to CRS 3577
+local_grid = file.path("/home/herna499/links/projects/def-jstinchc/herna499/proj_data")
+
+Sys.setenv(PROJ_DATA = local_grid)
+Sys.setenv(PROJ_LIB  = local_grid)
+Sys.setenv(PROJ_NETWORK = "OFF")
+Sys.setenv(GDAL_HTTP_MAX_RETRY = "0")
+
+message("PROJ Search Paths: ", paste(sf_proj_search_paths(), collapse = ", "))
+
+sf_proj_network(enable = FALSE)
+```
+
+```{r}
+# potential work around for R crashing. It shouldn't be a memory issue, but just in case, let's let terra use a temp directory and override the default terra limits by using BIGTIFF=YES.
+
+# Set temporary directory
+terra_tmp = "../processed_data/terra_temp"
+
+dir.create(
+  terra_tmp,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+terraOptions(
+  tempdir = terra_tmp,
+  memfrac = 0.5,
+  progress = 1
+)
+```
+
+Because we are starting in an empty environment after the 5.5 header, we need to explicitly recall our varibale names. I chose this instead of using RDS file formats because of how terra and RDS/RData work with C pointers. In my experience, SpatRasters and SpatVectors fall apart when using terra and RDS.
+
+```{r}
+## Set-up missing variable names after running batch script
+
+# Define source raster
+cube_file = "../processed_data/complete_cube.tif"
+
+# Define CNN predictor layers explicitly
+cnn_predictor_names = c(
+  "AA_MAP",
+  "AA_MAT",
+  "AA_avail_P",
+  "AA_elevation",
+  "AA_pH_cacl",
+  "AA_totalP",
+  "AA_total_N",
+  "TE_Clim_EAAS",
+  "TE_Clim_rh09ann",
+  "TE_Clim_varan",
+  "TE_Veg_AVHRR_FPAR_Mean",
+  "TE_Veg_Modis_FractCover_Mean_PV",
+  "TE_Veg_NDVI_mean_Q1",
+  "TE_Veg_NDVI_mean_Q2",
+  "TE_Veg_NDVI_mean_Q3",
+  "TE_Veg_NDVI_mean_Q4",
+  "TE_Veg_Persistant_green_Veg",
+  "IB_IBRA_ID",
+  "TE_Soil_ASC",
+  "TE_Soil_Atlas",
+  "TE_Soil_GenericSoilGroups",
+  "TE_Veg_landuse_18class",
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+# Define continuous raster layers
+continuous_raster_layers = c(
+  "AA_MAP",
+  "AA_MAT",
+  "AA_avail_P",
+  "AA_elevation",
+  "AA_pH_cacl",
+  "AA_totalP",
+  "AA_total_N",
+  "TE_Clim_EAAS",
+  "TE_Clim_rh09ann",
+  "TE_Clim_varan",
+  "TE_Veg_AVHRR_FPAR_Mean",
+  "TE_Veg_Modis_FractCover_Mean_PV",
+  "TE_Veg_NDVI_mean_Q1",
+  "TE_Veg_NDVI_mean_Q2",
+  "TE_Veg_NDVI_mean_Q3",
+  "TE_Veg_NDVI_mean_Q4",
+  "TE_Veg_Persistant_green_Veg"
+)
+
+# Define categorical raster layers
+categorical_raster_layers = c(
+  "IB_IBRA_ID",
+  "TE_Soil_ASC",
+  "TE_Soil_Atlas",
+  "TE_Soil_GenericSoilGroups",
+  "TE_Veg_landuse_18class",
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+# Define protected-area layers
+protected_layers = c(
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN",
+  "IU_ID_ZONE_TYPE"
+)
+
+# Define environmental categorical layers
+environmental_categorical_layers = setdiff(
+  categorical_raster_layers,
+  protected_layers
+)
+
+# Define output directories
+imputed_dir = "../processed_data/CNN_imputed"
+mask_dir = "../processed_data/CNN_imputation_masks"
+
+# Read raster cube from disk
+complete_cube = rast(cube_file)
+
+# Check that all requested layers exist
+missing_layers = setdiff(
+  cnn_predictor_names,
+  names(complete_cube)
+)
+
+if (length(missing_layers) > 0) {
+  stop(
+    "The following CNN layers are missing from complete_cube: ",
+    paste(missing_layers, collapse = ", ")
+  )
+}
+
+# Select CNN predictor layers
+cnn_cube = complete_cube[[cnn_predictor_names]]
+
+# Release the full cube reference
+rm(complete_cube)
+gc()
+
+# Check predictor cube
+names(cnn_cube)
+dim(cnn_cube)
+
+# Define output filenames
+imputed_files = file.path(
+  imputed_dir,
+  paste0(cnn_predictor_names, ".tif")
+)
+
+mask_files = file.path(
+  mask_dir,
+  paste0(cnn_predictor_names, "_mask.tif")
+)
+
+# Correct protected-area masks after batch imputation
+for (layer_name in protected_layers) {
+
+  mask_file = file.path(
+    mask_dir,
+    paste0(layer_name, "_mask.tif")
+  )
+
+  # Check that the original mask exists
+  if (!file.exists(mask_file)) {
+    stop("Protected-area mask not found: ", mask_file)
+  }
+
+  # Load the existing mask
+  mask_raster = rast(mask_file)
+
+  # Create an all-zero mask with the same geometry
+  corrected_mask = init(mask_raster, 0)
+
+  # Overwrite the original mask
+  writeRaster(
+    corrected_mask,
+    mask_file,
+    overwrite = TRUE,
+    wopt = list(
+      datatype = "INT1U",
+      gdal = "COMPRESS=LZW"
+    )
+  )
+
+  # Release raster objects
+  rm(mask_raster, corrected_mask)
+  gc()
+}
+
+# Reload imputed CNN predictors
+cnn_cube_imputed = rast(imputed_files)
+names(cnn_cube_imputed) = cnn_predictor_names
+
+# Reload CNN imputation masks
+cnn_imputation_mask = rast(mask_files)
+names(cnn_imputation_mask) = cnn_predictor_names
+```
+
+The imputed predictors and corrected masks are loaded. We need to validate them before extracting the 33 × 33 patches.
+
+We should check:
+1. All 25 layers are present and in the correct order.
+2. The imputed rasters and masks have exactly the same geometry as the original CNN cube.
+3. The three protected-area masks contain only zeros.
+4. Whether any NA values remain in the imputed predictors or masks.
+
+```{r}
+## Validate imputed CNN predictors and masks
+
+# Check layer names and order
+stopifnot(
+  identical(names(cnn_cube_imputed), cnn_predictor_names),
+  identical(names(cnn_imputation_mask), cnn_predictor_names)
+)
+
+# Check raster dimensions and geometry
+dim(cnn_cube)
+dim(cnn_cube_imputed)
+dim(cnn_imputation_mask)
+
+predictor_geometry_check = compareGeom(
+  cnn_cube,
+  cnn_cube_imputed,
+  stopOnError = FALSE
+)
+
+mask_geometry_check = compareGeom(
+  cnn_cube_imputed,
+  cnn_imputation_mask,
+  stopOnError = FALSE
+)
+
+predictor_geometry_check
+mask_geometry_check
+
+# Stop if raster geometries do not match
+if (!predictor_geometry_check || !mask_geometry_check) {
+  stop("CNN predictor or mask raster geometry does not match.")
+}
+
+# Check remaining missing values in imputed predictors
+predictor_missing = global(
+  is.na(cnn_cube_imputed),
+  "sum",
+  na.rm = TRUE
+)
+
+predictor_missing_check = data.frame(
+  layer = cnn_predictor_names,
+  remaining_NA = as.numeric(predictor_missing[, 1])
+)
+
+predictor_missing_check
+
+# Check missing values in imputation masks
+mask_missing = global(
+  is.na(cnn_imputation_mask),
+  "sum",
+  na.rm = TRUE
+)
+
+mask_missing_check = data.frame(
+  layer = cnn_predictor_names,
+  remaining_NA = as.numeric(mask_missing[, 1])
+)
+
+mask_missing_check
+
+# Check protected-area masks contain only zeros
+protected_mask_sums = global(
+  cnn_imputation_mask[[protected_layers]],
+  "sum",
+  na.rm = TRUE
+)
+
+protected_mask_sums
+
+# Check that protected-area masks contain no missing values
+protected_mask_missing = global(
+  is.na(cnn_imputation_mask[[protected_layers]]),
+  "sum",
+  na.rm = TRUE
+)
+
+protected_mask_missing
+```
+
+There seems to be quite a bit of missingness. Let's plot everything and see where the missingness is.
+
+```{r}
+## Reconstruct projected sample locations
+
+# Read sample metadata
+sample_metadata = read.csv(
+  "../raw_data/AusAMF/sample_metadata.csv",
+  stringsAsFactors = FALSE
+)
+
+# Create spatial points in WGS84
+modeling_points = vect(
+  sample_metadata,
+  geom = c("longitude", "latitude"),
+  crs = "EPSG:4326"
+)
+
+# Project sample locations to Australian Albers
+modeling_points_projected = project(
+  modeling_points,
+  "EPSG:3577"
+)
+
+# Verify sample locations
+stopifnot(
+  nrow(modeling_points_projected) == 610,
+  crs(modeling_points_projected) == crs(cnn_cube_imputed)
+)
+
+# Inspect projected coordinates
+sample_coordinates_projected = crds(
+  modeling_points_projected
+)
+
+head(sample_coordinates_projected)
+
+## Plot remaining missingness across CNN predictors
+
+# Exclude protected-area layers
+layers_to_plot = setdiff(
+  cnn_predictor_names,
+  protected_layers
+)
+
+# Set up multi-panel plotting
+old_par = par(no.readonly = TRUE)
+
+par(
+  mfrow = c(4, 6),
+  mar = c(1, 1, 2, 1)
+)
+
+# Plot missingness for each predictor
+for (layer_name in layers_to_plot) {
+
+  # Identify missing cells
+  missing_map = ifel(
+    is.na(cnn_cube_imputed[[layer_name]]),
+    1,
+    0
+  )
+
+  # Plot observed versus missing cells
+  plot(
+    missing_map,
+    main = layer_name,
+    col = c("grey95", "red"),
+    breaks = c(-0.5, 0.5, 1.5),
+    axes = FALSE,
+    plg = list(
+      title = "Missing",
+      legend = c("No", "Yes"),
+      cex = 0.7
+    )
+  )
+
+  # Overlay sample locations
+  points(
+    modeling_points_projected,
+    pch = 20,
+    col = "blue",
+    cex = 0.35
+  )
+
+  rm(missing_map)
+}
+
+# Restore plotting settings
+par(old_par)
+```
+
+It looks like the missingness is predominantly ocean. Let's use the original IBRA file to mask the oceans.
+
+```{r}
+## Inspect original IBRA layer as a potential terrestrial mask
+
+# Extract original IBRA layer
+ibra_original = cnn_cube[["IB_IBRA_ID"]]
+
+# Count original missing and non-missing cells
+ibra_missing = global(
+  is.na(ibra_original),
+  "sum",
+  na.rm = TRUE
+)
+
+ibra_observed = global(
+  !is.na(ibra_original),
+  "sum",
+  na.rm = TRUE
+)
+
+ibra_missing
+ibra_observed
+
+# Plot original IBRA coverage
+plot(
+  ibra_original,
+  main = "Original IBRA terrestrial coverage",
+  axes = FALSE
+)
+
+# Overlay sampling locations
+points(
+  modeling_points_projected,
+  pch = 20,
+  col = "red",
+  cex = 0.35
+)
+```
+
+Yep, we can use the IBRA as a terrestrial mask. This is likely to exclude inland aquatic habitats too, but that's okay for our terrestrial organism.
+
+```{r}
+## Check IBRA coverage at AMF sampling locations
+
+# Extract original IBRA values at sample locations
+ibra_at_samples = extract(
+  ibra_original,
+  modeling_points_projected
+)
+
+# Count missing and observed sample locations
+ibra_sample_missing = sum(
+  is.na(ibra_at_samples$IB_IBRA_ID)
+)
+
+ibra_sample_observed = sum(
+  !is.na(ibra_at_samples$IB_IBRA_ID)
+)
+
+# Summarize results
+data.frame(
+  total_samples = nrow(ibra_at_samples),
+  observed_IBRA = ibra_sample_observed,
+  missing_IBRA = ibra_sample_missing
+)
+
+# Identify samples without IBRA coverage
+if (ibra_sample_missing > 0) {
+
+  missing_sample_ids = modeling_points_projected$sample_number[
+    is.na(ibra_at_samples$IB_IBRA_ID)
+  ]
+
+  print(missing_sample_ids)
+}
+```
+
+Let's see what's wrong with the 3 samples that don't have IBRA values. Maybe this is a projection issue?
+
+```{r}
+## Compare CNN patches with and without IBRA terrestrial mask
+
+# Identify samples without IBRA coverage
+problem_samples = c(
+  "ausamf454",
+  "ausamf484",
+  "ausamf665"
+)
+
+# Select a representative continuous predictor
+predictor_to_plot = "AA_MAP"
+
+# Get raster resolution
+raster_resolution = res(cnn_cube_imputed)
+
+# Loop through affected samples
+for (sample_id in problem_samples) {
+
+  # Find sample location
+  sample_index = which(
+    modeling_points_projected$sample_number == sample_id
+  )
+
+  if (length(sample_index) != 1) {
+    stop("Could not uniquely identify sample: ", sample_id)
+  }
+
+  # Get sample coordinates
+  sample_xy = crds(
+    modeling_points_projected[sample_index, ]
+  )
+
+  # Determine sample cell
+  sample_cell = cellFromXY(
+    cnn_cube_imputed,
+    sample_xy
+  )
+
+  # Determine row and column
+  sample_row_col = rowColFromCell(
+    cnn_cube_imputed,
+    sample_cell
+  )
+
+  sample_row = sample_row_col[1, 1]
+  sample_col = sample_row_col[1, 2]
+
+  # Define 33 x 33 patch extent
+  patch_extent = ext(
+    sample_xy[1, 1] - 16.5 * raster_resolution[1],
+    sample_xy[1, 1] + 16.5 * raster_resolution[1],
+    sample_xy[1, 2] - 16.5 * raster_resolution[2],
+    sample_xy[1, 2] + 16.5 * raster_resolution[2]
+  )
+
+  # Extract patches
+  ibra_patch = crop(
+    ibra_original,
+    patch_extent,
+    snap = "near"
+  )
+
+  predictor_patch = crop(
+    cnn_cube_imputed[[predictor_to_plot]],
+    patch_extent,
+    snap = "near"
+  )
+
+  # Apply IBRA terrestrial mask
+  predictor_patch_masked = ifel(
+    !is.na(ibra_patch),
+    predictor_patch,
+    NA
+  )
+
+  # Check patch dimensions
+  print(sample_id)
+  print(dim(ibra_patch))
+  print(dim(predictor_patch))
+
+  # Plot comparison
+  old_par = par(no.readonly = TRUE)
+
+  par(
+    mfrow = c(1, 3),
+    mar = c(2, 2, 3, 4)
+  )
+
+  plot(
+    ibra_patch,
+    main = paste(sample_id, "- IBRA"),
+    axes = FALSE
+  )
+
+  plot(
+    predictor_patch,
+    main = "Without terrestrial mask",
+    axes = FALSE
+  )
+
+  plot(
+    predictor_patch_masked,
+    main = "With IBRA mask",
+    axes = FALSE
+  )
+
+  par(old_par)
+
+  # Release temporary objects
+  rm(
+    ibra_patch,
+    predictor_patch,
+    predictor_patch_masked
+  )
+}
+```
+
+Potential projection issue. If the coordinates were rounded too much, they may put the sample in the ocean.
+
+```{r}
+## Inspect original coordinates and their precision
+
+problem_samples = c(
+  "ausamf454",
+  "ausamf484",
+  "ausamf665"
+)
+
+problem_metadata = sample_metadata[
+  sample_metadata$sample_number %in% problem_samples,
+  c("sample_number", "longitude", "latitude")
+]
+
+print(problem_metadata)
+
+# Inspect the number of decimal places
+coordinate_precision = data.frame(
+  sample_number = problem_metadata$sample_number,
+  longitude_decimals = nchar(
+    sub("^[^.]*\\.?", "", as.character(problem_metadata$longitude))
+  ),
+  latitude_decimals = nchar(
+    sub("^[^.]*\\.?", "", as.character(problem_metadata$latitude))
+  )
+)
+
+print(coordinate_precision)
+
+## Compare original and projected sample coordinates
+
+projected_coordinates = as.data.frame(
+  crds(modeling_points_projected)
+)
+
+coordinate_comparison = data.frame(
+  sample_number = modeling_points_projected$sample_number,
+  longitude = sample_metadata$longitude[
+    match(
+      modeling_points_projected$sample_number,
+      sample_metadata$sample_number
+    )
+  ],
+  latitude = sample_metadata$latitude[
+    match(
+      modeling_points_projected$sample_number,
+      sample_metadata$sample_number
+    )
+  ],
+  projected_x = projected_coordinates[, 1],
+  projected_y = projected_coordinates[, 2]
+)
+
+coordinate_comparison = coordinate_comparison[
+  coordinate_comparison$sample_number %in% problem_samples,
+]
+
+print(coordinate_comparison)
+```
+Yeah. this is most likely a projection issue. the precision of the original latitude and longitude are very coarse with only one decimal value. 0.1 degrees is about 11.1 km NS and ~8 km EW, so it is not inconceivable that these points were put on the wrong side of the coast when reprojected.
+
+Our patch size is large enough to include the actual projected coordinate at that resolution. However, I am making a note that there may be systematic bias when it comes to precision particularly around coastlines.
+
+Moving forward, we will retain all 610 samples and use the IBRA as a hard terrestrial mask. I will make note about the low precision.
+
+```{r}
+## Create hard terrestrial mask from original IBRA raster
+
+# Extract original IBRA raster
+ibra_original = cnn_cube[["IB_IBRA_ID"]]
+
+# Create binary terrestrial mask
+# Land = 1; cells without IBRA coverage = NA
+terrestrial_mask = ifel(
+  !is.na(ibra_original),
+  1,
+  NA
+)
+
+# Define output filename
+terrestrial_mask_file = "../processed_data/CNN_terrestrial_mask.tif"
+
+# Save terrestrial mask
+writeRaster(
+  terrestrial_mask,
+  terrestrial_mask_file,
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "INT1U",
+    gdal = "COMPRESS=LZW"
+  )
+)
+
+# Check mask geometry
+stopifnot(
+  compareGeom(
+    terrestrial_mask,
+    cnn_cube_imputed,
+    stopOnError = FALSE
+  )
+)
+
+# Summarise terrestrial coverage
+terrestrial_cells = global(
+  !is.na(terrestrial_mask),
+  "sum",
+  na.rm = TRUE
+)[1, 1]
+
+nonterrestrial_cells = global(
+  is.na(terrestrial_mask),
+  "sum",
+  na.rm = TRUE
+)[1, 1]
+
+data.frame(
+  terrestrial_cells = terrestrial_cells,
+  nonterrestrial_cells = nonterrestrial_cells,
+  terrestrial_percent = terrestrial_cells /
+    (terrestrial_cells + nonterrestrial_cells) * 100
+)
+```
+```{r}
+## Apply terrestrial mask to CNN predictors
+
+# Define output directory
+terrestrial_dir = "../processed_data/CNN_terrestrial"
+
+dir.create(
+  terrestrial_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Define output filenames
+terrestrial_files = file.path(
+  terrestrial_dir,
+  paste0(cnn_predictor_names, ".tif")
+)
+
+# Apply terrestrial mask to each predictor
+for (i in seq_along(cnn_predictor_names)) {
+
+  layer_name = cnn_predictor_names[i]
+
+  # Load imputed predictor
+  predictor = cnn_cube_imputed[[layer_name]]
+
+  # Apply terrestrial mask
+  predictor_terrestrial = mask(
+    predictor,
+    terrestrial_mask
+  )
+
+  # Save masked predictor
+  writeRaster(
+    predictor_terrestrial,
+    terrestrial_files[i],
+    overwrite = TRUE,
+    wopt = list(
+      datatype = ifelse(
+        layer_name %in% categorical_raster_layers,
+        "INT4S",
+        "FLT4S"
+      ),
+      gdal = "COMPRESS=LZW"
+    )
+  )
+
+  message(
+    "Saved terrestrial predictor: ",
+    layer_name
+  )
+
+  # Release temporary objects
+  rm(predictor, predictor_terrestrial)
+  gc()
+}
+```
+
+```{r}
+## Reload terrestrial CNN predictors
+
+cnn_cube_terrestrial = rast(terrestrial_files)
+names(cnn_cube_terrestrial) = cnn_predictor_names
+
+# Check dimensions and geometry
+dim(cnn_cube_terrestrial)
+
+stopifnot(
+  compareGeom(
+    cnn_cube_terrestrial,
+    terrestrial_mask,
+    stopOnError = FALSE
+  )
+)
+
+# Check terrestrial coverage across predictors
+terrestrial_missing = global(
+  is.na(cnn_cube_terrestrial),
+  "sum",
+  na.rm = TRUE
+)
+
+terrestrial_missing
+```
+
+IU_ID_ZONE_TYPE is fully missing. Why?
+
+```{r}
+## Check IU_ID_ZONE_TYPE before and after imputation
+
+# Original values
+global(
+  !is.na(cnn_cube[["IU_ID_ZONE_TYPE"]]),
+  "sum",
+  na.rm = TRUE
+)
+
+# Imputed values
+global(
+  !is.na(cnn_cube_imputed[["IU_ID_ZONE_TYPE"]]),
+  "sum",
+  na.rm = TRUE
+)
+
+# Terrestrial-masked values
+global(
+  !is.na(cnn_cube_terrestrial[["IU_ID_ZONE_TYPE"]]),
+  "sum",
+  na.rm = TRUE
+)
+```
+
+Visually inspect the maps before and after imputation and before and after masking.
+```{r}
+## Plot IU_ID_ZONE_TYPE data coverage
+
+# Load the three versions
+zone_original = cnn_cube[["IU_ID_ZONE_TYPE"]]
+zone_imputed = cnn_cube_imputed[["IU_ID_ZONE_TYPE"]]
+zone_terrestrial = cnn_cube_terrestrial[["IU_ID_ZONE_TYPE"]]
+
+# Convert to binary coverage rasters
+original_coverage = !is.na(zone_original)
+imputed_coverage = !is.na(zone_imputed)
+terrestrial_coverage = !is.na(zone_terrestrial)
+
+# Set common plotting layout
+par(
+  mfrow = c(1, 3),
+  mar = c(3, 3, 4, 5)
+)
+
+# Plot original coverage
+plot(
+  original_coverage,
+  main = "Original",
+  col = c("grey90", "darkgreen"),
+  axes = FALSE,
+  legend = FALSE
+)
+
+# Plot imputed coverage
+plot(
+  imputed_coverage,
+  main = "Imputed",
+  col = c("grey90", "darkgreen"),
+  axes = FALSE,
+  legend = FALSE
+)
+
+# Plot terrestrial-masked coverage
+plot(
+  terrestrial_coverage,
+  main = "Terrestrial masked",
+  col = c("grey90", "darkgreen"),
+  axes = FALSE,
+  legend = FALSE
+)
+
+# Restore plotting layout
+par(mfrow = c(1, 1))
+```
+
+```{r}
+## Plot original IU_ID_ZONE_TYPE
+
+# Extract original layer
+zone_original = cnn_cube[["IU_ID_ZONE_TYPE"]]
+
+# Plot original categorical values
+plot(
+  zone_original,
+  main = "Original IU_ID_ZONE_TYPE",
+  axes = TRUE,
+  plg = list(
+    title = "Zone type",
+    cex = 0.7
+  )
+)
+```
+
+There's only a single zone type which basically just recreates the protection mask. Let's remove IU_ID_ZONE_TYPE from the data cube.
+
+```{r}
+## Recreate variable definitions to not include ZONE_TYPE
+
+# Define categorical raster layers
+categorical_raster_layers = c(
+  "IB_IBRA_ID",
+  "TE_Soil_ASC",
+  "TE_Soil_Atlas",
+  "TE_Soil_GenericSoilGroups",
+  "TE_Veg_landuse_18class",
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN"
+)
+
+# Define protected-area layers
+protected_layers = c(
+  "IU_ID_TYPE",
+  "IU_ID_MGT_PLAN"
+)
+
+# Update predictor names
+cnn_predictor_names = setdiff(
+  cnn_predictor_names,
+  "IU_ID_ZONE_TYPE"
+)
+
+# Update environmental categorical layers
+environmental_categorical_layers = setdiff(
+  categorical_raster_layers,
+  protected_layers
+)
+
+# Remove the layer from loaded raster objects
+cnn_cube = cnn_cube[[cnn_predictor_names]]
+cnn_cube_imputed = cnn_cube_imputed[[cnn_predictor_names]]
+cnn_cube_terrestrial = cnn_cube_terrestrial[[cnn_predictor_names]]
+cnn_imputation_mask = cnn_imputation_mask[[cnn_predictor_names]]
+
+# Refresh output file lists
+imputed_files = file.path(
+  imputed_dir,
+  paste0(cnn_predictor_names, ".tif")
+)
+
+mask_files = file.path(
+  mask_dir,
+  paste0(cnn_predictor_names, "_mask.tif")
+)
+
+terrestrial_files = file.path(
+  terrestrial_dir,
+  paste0(cnn_predictor_names, ".tif")
+)
+
+# Verify predictor count and names
+length(cnn_predictor_names)
+names(cnn_cube_terrestrial)
+
+# Check remaining protected-area layers
+protected_layers
+
+# Check their valid cell counts
+global(
+  !is.na(cnn_cube_terrestrial[[protected_layers]]),
+  "sum",
+  na.rm = TRUE
+)
+```
+
+We've done quite a bit of preprocessing for the CNN input. Let's just check our predictor cube before continuing.
+
+```{r}
+## Verify final CNN predictor cube
+
+# Check predictor count
+length(cnn_predictor_names)
+
+# Check predictor names
+cnn_predictor_names
+
+# Check layer names across raster objects
+list(
+  original = names(cnn_cube),
+  imputed = names(cnn_cube_imputed),
+  terrestrial = names(cnn_cube_terrestrial),
+  masks = names(cnn_imputation_mask)
+)
+
+# Check raster dimensions
+dim(cnn_cube)
+dim(cnn_cube_imputed)
+dim(cnn_cube_terrestrial)
+dim(cnn_imputation_mask)
+
+# Confirm all raster objects contain the same predictors
+stopifnot(
+  identical(names(cnn_cube), cnn_predictor_names),
+  identical(names(cnn_cube_imputed), cnn_predictor_names),
+  identical(names(cnn_cube_terrestrial), cnn_predictor_names),
+  identical(names(cnn_imputation_mask), cnn_predictor_names)
+)
+
+# Confirm raster geometries match
+stopifnot(
+  compareGeom(cnn_cube, cnn_cube_imputed, stopOnError = FALSE),
+  compareGeom(cnn_cube, cnn_cube_terrestrial, stopOnError = FALSE),
+  compareGeom(cnn_cube, cnn_imputation_mask, stopOnError = FALSE),
+  compareGeom(cnn_cube, terrestrial_mask, stopOnError = FALSE)
+)
+
+# Check expected output files
+data.frame(
+  predictor = cnn_predictor_names,
+  imputed_exists = file.exists(imputed_files),
+  mask_exists = file.exists(mask_files),
+  terrestrial_exists = file.exists(terrestrial_files)
+)
+
+# Confirm all expected files exist
+stopifnot(
+  all(file.exists(imputed_files)),
+  all(file.exists(mask_files)),
+  all(file.exists(terrestrial_files))
+)
+
+# Check predictor classifications
+data.frame(
+  predictor = cnn_predictor_names,
+  type = ifelse(
+    cnn_predictor_names %in% continuous_raster_layers,
+    "Continuous",
+    "Categorical"
+  )
+)
+```
+
+```{r}
+## Verify CNN patch extraction coordinates are within the raster boundaries
+
+# Define CNN patch dimensions
+patch_size = 33
+patch_radius = (patch_size - 1) / 2
+
+# Extract projected sample coordinates
+sample_coordinates_projected = crds(
+  modeling_points_projected
+)
+
+# Extract raster cell numbers for sample locations
+sample_cells = cellFromXY(
+  cnn_cube_terrestrial,
+  sample_coordinates_projected
+)
+
+# Check that all sample locations fall within the raster
+stopifnot(
+  length(sample_cells) == 610,
+  !anyNA(sample_cells)
+)
+
+# Calculate row and column positions
+sample_rows_cols = rowColFromCell(
+  cnn_cube_terrestrial,
+  sample_cells
+)
+
+# Calculate patch boundaries
+patch_boundaries = data.frame(
+  row_min = sample_rows_cols[, 1] - patch_radius,
+  row_max = sample_rows_cols[, 1] + patch_radius,
+  col_min = sample_rows_cols[, 2] - patch_radius,
+  col_max = sample_rows_cols[, 2] + patch_radius
+)
+
+# Identify patches extending beyond the raster
+outside_patches = (
+  patch_boundaries$row_min < 1 |
+  patch_boundaries$row_max > nrow(cnn_cube_terrestrial) |
+  patch_boundaries$col_min < 1 |
+  patch_boundaries$col_max > ncol(cnn_cube_terrestrial)
+)
+
+# Summarise patch boundaries
+table(outside_patches)
+
+# Check sample and patch counts
+data.frame(
+  total_samples = length(sample_cells),
+  valid_sample_cells = sum(!is.na(sample_cells)),
+  patches_inside_raster = sum(!outside_patches),
+  patches_outside_raster = sum(outside_patches)
+)
+```
+All patches are within the raster.
+
+```{r}
+## Extract CNN patches
+
+# Define patch array
+cnn_patches = array(
+  NA_real_,
+  dim = c(
+    length(sample_cells),
+    patch_size,
+    patch_size,
+    length(cnn_predictor_names)
+  ),
+  dimnames = list(
+    sample = sample_metadata$sample_number,
+    row = NULL,
+    col = NULL,
+    predictor = cnn_predictor_names
+  )
+)
+
+# Extract patches for each sample
+for (i in seq_along(sample_cells)) {
+
+  # Define patch boundaries
+  row_start = sample_rows_cols[i, 1] - patch_radius
+  row_end = sample_rows_cols[i, 1] + patch_radius
+  col_start = sample_rows_cols[i, 2] - patch_radius
+  col_end = sample_rows_cols[i, 2] + patch_radius
+
+  # Define patch extent
+  patch_extent = ext(
+    xmin(cnn_cube_terrestrial) +
+      (col_start - 1) * res(cnn_cube_terrestrial)[1],
+    xmin(cnn_cube_terrestrial) +
+      col_end * res(cnn_cube_terrestrial)[1],
+    ymax(cnn_cube_terrestrial) -
+      row_end * res(cnn_cube_terrestrial)[2],
+    ymax(cnn_cube_terrestrial) -
+      (row_start - 1) * res(cnn_cube_terrestrial)[2]
+  )
+
+  # Extract sample patch
+  patch = crop(
+    cnn_cube_terrestrial,
+    patch_extent,
+    snap = "near"
+  )
+
+  # Verify patch dimensions
+  if (!all(dim(patch)[1:2] == c(patch_size, patch_size))) {
+    stop("Unexpected patch dimensions for sample: ", i)
+  }
+
+  # Store patch values
+  cnn_patches[i, , , ] = as.array(patch)
+
+  # Report progress
+  if (i %% 25 == 0) {
+    message("Extracted patches: ", i, "/", length(sample_cells))
+  }
+
+  # Release temporary object
+  rm(patch)
+}
+
+# Verify extracted array dimensions
+dim(cnn_patches)
+
+# Verify predictor names
+dimnames(cnn_patches)$predictor
+
+# Verify sample count
+dimnames(cnn_patches)$sample
+```
+```{r}
+## Diagnose CNN patch missingness
+
+# Calculate missing values per predictor
+missing_by_predictor = apply(
+  cnn_patches,
+  4,
+  function(x) sum(is.na(x))
+)
+
+# Calculate missing values per sample
+missing_by_sample = apply(
+  cnn_patches,
+  1,
+  function(x) sum(is.na(x))
+)
+
+# Calculate missing values per sample and predictor
+missing_sample_predictor = apply(
+  cnn_patches,
+  c(1, 4),
+  function(x) sum(is.na(x))
+)
+
+# Summarise missingness by predictor
+missing_predictor_summary = data.frame(
+  predictor = cnn_predictor_names,
+  missing_cells = missing_by_predictor,
+  missing_percent = missing_by_predictor /
+    (length(sample_cells) * patch_size * patch_size) * 100
+)
+
+missing_predictor_summary
+
+# Summarise missingness by sample
+summary(missing_by_sample)
+
+# Identify samples with the most missing values
+head(
+  data.frame(
+    sample = dimnames(cnn_patches)$sample,
+    missing_cells = missing_by_sample,
+    missing_percent = missing_by_sample /
+      (patch_size * patch_size * length(cnn_predictor_names)) * 100
+  )[order(missing_by_sample, decreasing = TRUE), ],
+  10
+)
+
+# Overall missingness
+sum(is.na(cnn_patches))
+
+sum(is.na(cnn_patches)) / length(cnn_patches) * 100
+```
+ausamf665 is completely missing which makes sense since that was one of our problem samples earlier and it had no data in its plot.
+
+```{r}
+## Remove sample with entirely missing CNN patch
+
+# Identify sample to remove
+sample_to_remove = "ausamf665"
+
+# Identify remaining samples
+keep_samples = dimnames(cnn_patches)$sample != sample_to_remove
+
+# Remove sample from CNN patches
+cnn_patches = cnn_patches[keep_samples, , , , drop = FALSE]
+
+# Update sample coordinates and cell references
+sample_coordinates_projected = sample_coordinates_projected[
+  keep_samples,
+  ,
+  drop = FALSE
+]
+
+sample_cells = sample_cells[keep_samples]
+sample_rows_cols = sample_rows_cols[
+  keep_samples,
+  ,
+  drop = FALSE
+]
+
+# Verify remaining samples
+dim(cnn_patches)
+
+# Verify removed sample is absent
+sample_to_remove %in% dimnames(cnn_patches)$sample
+
+# Confirm sample count
+length(dimnames(cnn_patches)$sample)
+```
+
+We should also remove ausamf665 from the MLP data too.
+
+```{r}
+## Remove ausamf665 from saved MLP datasets
+
+# Load saved datasets
+fold_data = readRDS("../processed_data/MLP_fold_data.rds")
+mlp_preprocessing = readRDS("../processed_data/MLP_preprocessing.rds")
+sample_folds = read.csv(
+  "../processed_data/spatial_folds.csv",
+  stringsAsFactors = FALSE
+)
+
+# Identify sample to remove
+sample_to_remove = "ausamf665"
+
+# Verify original sample count and presence
+stopifnot(
+  nrow(sample_folds) == 610,
+  sample_to_remove %in% sample_folds$sample_number
+)
+
+# Update each fold
+for (i in 1:5) {
+
+  # Identify original training and validation samples
+  train_ids = sample_folds$sample_number[
+    sample_folds$fold != i
+  ]
+
+  val_ids = sample_folds$sample_number[
+    sample_folds$fold == i
+  ]
+
+  # Identify rows to retain
+  train_keep = train_ids != sample_to_remove
+  val_keep = val_ids != sample_to_remove
+
+  # Filter MLP predictors and responses
+  fold_data[[i]]$X_train = fold_data[[i]]$X_train[
+    train_keep,
+    ,
+    drop = FALSE
+  ]
+
+  fold_data[[i]]$X_val = fold_data[[i]]$X_val[
+    val_keep,
+    ,
+    drop = FALSE
+  ]
+
+  fold_data[[i]]$Y_train = fold_data[[i]]$Y_train[
+    train_keep,
+    ,
+    drop = FALSE
+  ]
+
+  fold_data[[i]]$Y_val = fold_data[[i]]$Y_val[
+    val_keep,
+    ,
+    drop = FALSE
+  ]
+
+  # Filter continuous preprocessing data
+  mlp_preprocessing$continuous[[i]]$X_train =
+    mlp_preprocessing$continuous[[i]]$X_train[
+      train_keep,
+      ,
+      drop = FALSE
+    ]
+
+  mlp_preprocessing$continuous[[i]]$X_val =
+    mlp_preprocessing$continuous[[i]]$X_val[
+      val_keep,
+      ,
+      drop = FALSE
+    ]
+
+  # Filter categorical preprocessing data
+  mlp_preprocessing$categorical[[i]]$X_train =
+    mlp_preprocessing$categorical[[i]]$X_train[
+      train_keep,
+      ,
+      drop = FALSE
+    ]
+
+  mlp_preprocessing$categorical[[i]]$X_val =
+    mlp_preprocessing$categorical[[i]]$X_val[
+      val_keep,
+      ,
+      drop = FALSE
+    ]
+
+}
+
+# Remove sample from spatial fold assignments
+sample_folds = sample_folds[
+  sample_folds$sample_number != sample_to_remove,
+  ,
+  drop = FALSE
+]
+
+# Rebuild fold indices for the 609 remaining samples
+mlp_preprocessing$fold_indices = lapply(
+  1:5,
+  function(i) {
+    list(
+      train_idx = which(sample_folds$fold != i),
+      val_idx = which(sample_folds$fold == i)
+    )
+  }
+)
+
+# Save updated datasets
+saveRDS(
+  fold_data,
+  "../processed_data/MLP_fold_data.rds"
+)
+
+saveRDS(
+  mlp_preprocessing,
+  "../processed_data/MLP_preprocessing.rds"
+)
+
+write.csv(
+  sample_folds,
+  "../processed_data/spatial_folds.csv",
+  row.names = FALSE
+)
+
+# Verify updated sample counts
+data.frame(
+  fold = 1:5,
+  n_train = sapply(fold_data, function(x) nrow(x$X_train)),
+  n_val = sapply(fold_data, function(x) nrow(x$X_val))
+)
+
+nrow(sample_folds)
+sample_to_remove %in% sample_folds$sample_number
+```
+```{r}
+## Prepare and save CNN dataset
+
+# Remove sample 665 if it is still present
+sample_to_remove = "ausamf665"
+
+if (sample_to_remove %in% dimnames(cnn_patches)$sample) {
+  keep_samples = dimnames(cnn_patches)$sample != sample_to_remove
+  cnn_patches = cnn_patches[keep_samples, , , , drop = FALSE]
+}
+
+# Identify remaining sample IDs
+cnn_sample_ids = dimnames(cnn_patches)$sample
+
+# Retrieve sample metadata in patch-array order
+cnn_sample_metadata = sample_metadata[
+  match(cnn_sample_ids, sample_metadata$sample_number),
+  ,
+  drop = FALSE
+]
+
+# Retrieve updated spatial fold assignments
+sample_folds = read.csv(
+  "../processed_data/spatial_folds.csv",
+  stringsAsFactors = FALSE
+)
+
+cnn_sample_folds = sample_folds[
+  match(cnn_sample_ids, sample_folds$sample_number),
+  ,
+  drop = FALSE
+]
+
+# Verify sample alignment
+stopifnot(
+  nrow(cnn_sample_metadata) == dim(cnn_patches)[1],
+  nrow(cnn_sample_folds) == dim(cnn_patches)[1],
+  identical(cnn_sample_metadata$sample_number, cnn_sample_ids),
+  identical(cnn_sample_folds$sample_number, cnn_sample_ids),
+  !sample_to_remove %in% cnn_sample_ids
+)
+
+# Assemble CNN dataset
+cnn_dataset = list(
+  patches = cnn_patches,
+  sample_metadata = cnn_sample_metadata,
+  sample_folds = cnn_sample_folds,
+  predictor_names = cnn_predictor_names,
+  categorical_predictors = categorical_raster_layers,
+  protected_predictors = protected_layers,
+  patch_size = patch_size,
+  patch_radius = patch_radius
+)
+
+# Save CNN dataset
+saveRDS(
+  cnn_dataset,
+  "../processed_data/CNN_dataset.rds"
+)
+
+# Verify saved dataset
+saved_cnn_dataset = readRDS(
+  "../processed_data/CNN_dataset.rds"
+)
+
+dim(saved_cnn_dataset$patches)
+nrow(saved_cnn_dataset$sample_metadata)
+table(saved_cnn_dataset$sample_folds$fold)
+```
+
+Let's check we have not deleted or incorrectly overwritten anything. So, we should expect that our spatial fold and MLP data exist. The dimensions are the same as in previous chunks. Etc.
+
+```{r}
+# Check CNN patch array
+dim(cnn_patches)
+dimnames(cnn_patches)$sample
+dimnames(cnn_patches)$predictor
+
+# Check sample metadata
+dim(sample_metadata)
+names(sample_metadata)
+
+# Check spatial fold assignments
+sample_folds = read.csv(
+  "../processed_data/spatial_folds.csv",
+  stringsAsFactors = FALSE
+)
+
+dim(sample_folds)
+names(sample_folds)
+head(sample_folds)
+
+# Check saved MLP datasets
+file.exists("../processed_data/MLP_fold_data.rds")
+file.exists("../processed_data/MLP_preprocessing.rds")
+
+# Check whether the CNN dataset has already been saved
+file.exists("../processed_data/CNN_dataset.rds")
+```
+
+```{r}
+## Save and validate CNN data
+# Match sample metadata to CNN patch order
+cnn_sample_ids = dimnames(cnn_patches)$sample
+
+cnn_sample_metadata = sample_metadata[
+  match(cnn_sample_ids, sample_metadata$sample_number),
+  ,
+  drop = FALSE
+]
+
+# Match spatial folds to CNN patch order
+cnn_sample_folds = sample_folds[
+  match(cnn_sample_ids, sample_folds$sample_number),
+  ,
+  drop = FALSE
+]
+
+# Verify sample alignment
+stopifnot(
+  !anyNA(cnn_sample_metadata$sample_number),
+  !anyNA(cnn_sample_folds$sample_number),
+  identical(cnn_sample_metadata$sample_number, cnn_sample_ids),
+  identical(cnn_sample_folds$sample_number, cnn_sample_ids),
+  !("ausamf665" %in% cnn_sample_ids),
+  nrow(cnn_sample_metadata) == 609,
+  nrow(cnn_sample_folds) == 609
+)
+
+# Verify all five folds are represented
+print(table(cnn_sample_folds$fold))
+
+# Define predictor classifications
+cnn_continuous_predictors = c(
+  "AA_MAP", "AA_MAT", "AA_avail_P", "AA_elevation",
+  "AA_pH_cacl", "AA_totalP", "AA_total_N",
+  "TE_Clim_EAAS", "TE_Clim_rh09ann", "TE_Clim_varan",
+  "TE_Veg_AVHRR_FPAR_Mean",
+  "TE_Veg_Modis_FractCover_Mean_PV",
+  "TE_Veg_NDVI_mean_Q1", "TE_Veg_NDVI_mean_Q2",
+  "TE_Veg_NDVI_mean_Q3", "TE_Veg_NDVI_mean_Q4",
+  "TE_Veg_Persistant_green_Veg"
+)
+
+cnn_categorical_predictors = c(
+  "IB_IBRA_ID", "TE_Soil_ASC", "TE_Soil_Atlas",
+  "TE_Soil_GenericSoilGroups", "TE_Veg_landuse_18class",
+  "IU_ID_TYPE", "IU_ID_MGT_PLAN"
+)
+
+stopifnot(
+  setequal(
+    c(cnn_continuous_predictors, cnn_categorical_predictors),
+    dimnames(cnn_patches)$predictor
+  )
+)
+
+# Assemble CNN dataset
+cnn_dataset = list(
+  patches = cnn_patches,
+  sample_metadata = cnn_sample_metadata,
+  sample_folds = cnn_sample_folds,
+  predictor_names = dimnames(cnn_patches)$predictor,
+  continuous_predictors = cnn_continuous_predictors,
+  categorical_predictors = cnn_categorical_predictors,
+  patch_size = 33,
+  patch_radius = 16
+)
+
+# Save CNN dataset
+saveRDS(
+  cnn_dataset,
+  "../processed_data/CNN_dataset.rds"
+)
+
+# Verify saved file
+saved_cnn_dataset = readRDS(
+  "../processed_data/CNN_dataset.rds"
+)
+
+dim(saved_cnn_dataset$patches)
+nrow(saved_cnn_dataset$sample_metadata)
+table(saved_cnn_dataset$sample_folds$fold)
+```
+
+```{r}
+## Create terrestrial mask
+# Identify IBRA predictor position
+ibra_index = match(
+  "IB_IBRA_ID",
+  cnn_dataset$predictor_names
+)
+
+# Create terrestrial mask
+cnn_terrestrial_mask = !is.na(
+  cnn_dataset$patches[, , , ibra_index]
+)
+
+# Check dimensions and values
+dim(cnn_terrestrial_mask)
+table(cnn_terrestrial_mask)
+
+# Check terrestrial coverage by sample
+terrestrial_coverage = apply(
+  cnn_terrestrial_mask,
+  1,
+  mean
+)
+
+summary(terrestrial_coverage)
+```
+
+```{r}
+## Get indices of predictors
+# Identify predictor indices
+cnn_continuous_indices = match(
+  cnn_dataset$continuous_predictors,
+  cnn_dataset$predictor_names
+)
+
+cnn_categorical_indices = match(
+  cnn_dataset$categorical_predictors,
+  cnn_dataset$predictor_names
+)
+
+# Verify predictor classifications
+stopifnot(
+  length(cnn_continuous_indices) == 17,
+  length(cnn_categorical_indices) == 7,
+  !anyNA(cnn_continuous_indices),
+  !anyNA(cnn_categorical_indices),
+  length(intersect(
+    cnn_continuous_indices,
+    cnn_categorical_indices
+  )) == 0
+)
+
+# Verify terrestrial mask dimensions
+stopifnot(
+  identical(
+    dim(cnn_terrestrial_mask),
+    dim(cnn_dataset$patches)[1:3]
+  )
+)
+
+# Report preprocessing dimensions
+length(cnn_continuous_indices)
+length(cnn_categorical_indices)
+dim(cnn_terrestrial_mask)
+```
+
+Center and scale the continuous data only using the training data for each spatial fold and excluding non-missing pixels (e.g., aquatic pixels).
+
+```{r}
+# Identify sample folds
+cnn_fold_assignments = cnn_dataset$sample_folds$fold
+
+# Initialize scaling parameters
+cnn_scaling_parameters = vector(
+  "list",
+  length = 5
+)
+
+# Calculate training-fold scaling parameters
+for (fold in 1:5) {
+
+  # Identify training samples
+  train_indices = which(cnn_fold_assignments != fold)
+
+  # Initialize parameter storage
+  fold_parameters = data.frame(
+    predictor = cnn_dataset$continuous_predictors,
+    mean = NA_real_,
+    sd = NA_real_
+  )
+
+  # Calculate parameters for each predictor
+  for (j in seq_along(cnn_continuous_indices)) {
+
+    predictor_index = cnn_continuous_indices[j]
+
+    # Extract training predictor values
+    values = cnn_dataset$patches[
+      train_indices, , , predictor_index
+    ]
+
+    # Retain terrestrial, observed values
+    mask = cnn_terrestrial_mask[train_indices, , ]
+
+    observed_values = values[
+      mask & !is.na(values) & is.finite(values)
+    ]
+
+    # Calculate mean and standard deviation
+    fold_parameters$mean[j] = mean(observed_values)
+    fold_parameters$sd[j] = sd(observed_values)
+  }
+
+  # Store fold parameters
+  cnn_scaling_parameters[[fold]] = fold_parameters
+}
+
+# Inspect scaling parameters
+cnn_scaling_parameters[[1]]
+
+# Check scaling parameters across all folds
+scaling_checks = do.call(
+  rbind,
+  lapply(seq_along(cnn_scaling_parameters), function(fold) {
+
+    parameters = cnn_scaling_parameters[[fold]]
+
+    data.frame(
+      fold = fold,
+      all_means_finite = all(is.finite(parameters$mean)),
+      all_sds_finite = all(is.finite(parameters$sd)),
+      all_sds_positive = all(parameters$sd > 0)
+    )
+  })
+)
+
+scaling_checks
+```
+
+```{r}
+# Initialize storage for fold-specific scaled patches
+cnn_patches_scaled = vector("list", length = 5)
+
+# Create a standardized dataset for each fold
+for (fold in 1:5) {
+
+  # Start with the original, unscaled patches
+  fold_patches = cnn_dataset$patches
+
+  # Apply this fold's training parameters to all samples
+  for (j in seq_along(cnn_continuous_indices)) {
+
+    predictor_index = cnn_continuous_indices[j]
+
+    fold_mean = cnn_scaling_parameters[[fold]]$mean[j]
+    fold_sd = cnn_scaling_parameters[[fold]]$sd[j]
+
+    # Extract predictor values
+    values = fold_patches[
+      , , , predictor_index
+    ]
+    
+    
+    # Standardize finite values, preserving missing values
+    valid = !is.na(values) & is.finite(values)
+
+    values[valid] = (
+      values[valid] - fold_mean
+    ) / fold_sd
+
+    # Store standardized values
+    fold_patches[
+      , , , predictor_index
+    ] = values
+  }
+
+  # Store the fold-specific dataset
+  cnn_patches_scaled[[fold]] = fold_patches
+}
+
+# Check dimensions for each fold
+lapply(cnn_patches_scaled, dim)
+```
+
+```{r}
+# Initialize validation results
+cnn_scaling_validation = vector("list", length = 5)
+
+# Validate standardization within each training fold
+for (fold in 1:5) {
+
+  # Identify training samples
+  train_indices = which(cnn_fold_assignments != fold)
+
+  # Initialize results
+  validation_results = data.frame(
+    predictor = cnn_dataset$continuous_predictors,
+    mean = NA_real_,
+    sd = NA_real_
+  )
+
+  # Calculate standardized statistics
+  for (j in seq_along(cnn_continuous_indices)) {
+
+    predictor_index = cnn_continuous_indices[j]
+
+    values = cnn_patches_scaled[[fold]][
+      train_indices, , , predictor_index
+    ]
+
+    mask = cnn_terrestrial_mask[train_indices, , ]
+
+    observed_values = values[
+      mask & !is.na(values) & is.finite(values)
+    ]
+
+    validation_results$mean[j] = mean(observed_values)
+    validation_results$sd[j] = sd(observed_values)
+  }
+
+  cnn_scaling_validation[[fold]] = validation_results
+}
+
+# Inspect fold 1
+cnn_scaling_validation[[1]]
+```
+CNN input tensors cannot contain NA or infinite values, so we need to represent missingness explicitly rather than simply discard it.
+
+We will:
+1. Continuous predictors: Replace missing standardized values with 0 (the training-fold mean) and add a corresponding missingness indicator channel for each predictor.
+2. Categorical predictors: Use one-hot encoding, with missing values represented as their own category where applicable.
+3. Terrestrial mask: Retain it as a separate channel, so the model can distinguish non-terrestrial pixels from missing environmental observations.
+
+```{r}
+# Initialize continuous missingness indicators
+cnn_continuous_missingness = array(
+  0L,
+  dim = c(
+    dim(cnn_dataset$patches)[1:3],
+    length(cnn_continuous_indices)
+  ),
+  dimnames = list(
+    dimnames(cnn_dataset$patches)$sample,
+    NULL,
+    NULL,
+    cnn_dataset$continuous_predictors
+  )
+)
+
+# Create missingness indicators and replace missing standardized values
+for (j in seq_along(cnn_continuous_indices)) {
+
+  predictor_index = cnn_continuous_indices[j]
+
+  # Identify original predictor values
+  original_values = cnn_dataset$patches[
+    , , , predictor_index
+  ]
+
+  # Identify missing values within terrestrial areas
+  missing_values = (
+    cnn_terrestrial_mask &
+    !is.finite(original_values)
+  )
+
+  # Store missingness indicators
+  cnn_continuous_missingness[
+    , , , j
+  ] = as.integer(missing_values)
+
+  # Replace non-finite values in each fold's standardized data
+  for (fold in 1:5) {
+
+    values = cnn_patches_scaled[[fold]][
+      , , , predictor_index
+    ]
+
+    values[!is.finite(values)] = 0
+
+    cnn_patches_scaled[[fold]][
+      , , , predictor_index
+    ] = values
+  }
+}
+
+# Inspect dimensions and missingness counts
+dim(cnn_continuous_missingness)
+
+colSums(
+  matrix(
+    cnn_continuous_missingness,
+    ncol = length(cnn_continuous_indices)
+  )
+)
+```
+
+```{r}
+# Prepare continuous channels for CNN input
+for (fold in 1:5) {
+
+  # Process each continuous predictor
+  for (predictor_index in cnn_continuous_indices) {
+
+    values = cnn_patches_scaled[[fold]][
+      , , , predictor_index
+    ]
+
+    # Replace missing values with zero
+    values[is.na(values) | !is.finite(values)] = 0
+
+    # Store updated values
+    cnn_patches_scaled[[fold]][
+      , , , predictor_index
+    ] = values
+  }
+}
+
+# Confirm all continuous channels contain finite values
+continuous_finite_checks = sapply(
+  cnn_patches_scaled,
+  function(patches) {
+
+    all(
+      is.finite(
+        patches[, , , cnn_continuous_indices]
+      )
+    )
+  }
+)
+
+continuous_finite_checks
+```
+
+Create a terrestrial mask as an extra channel so we can keep track of what is land and what is not.
+
+```{r}
+# Append terrestrial mask as an additional channel
+cnn_patches_with_mask = vector("list", length = 5)
+
+for (fold in 1:5) {
+
+  # Add a new channel for the terrestrial mask
+  fold_patches = array(
+    NA_real_,
+    dim = c(
+      dim(cnn_patches_scaled[[fold]])[1:3],
+      25
+    )
+  )
+
+  # Copy the 24 existing predictor channels
+  fold_patches[, , , 1:24] = cnn_patches_scaled[[fold]]
+
+  # Add terrestrial mask as channel 25
+  fold_patches[, , , 25] = as.numeric(cnn_terrestrial_mask)
+
+  # Preserve sample and predictor names
+  dimnames(fold_patches) = list(
+    sample = dimnames(cnn_patches_scaled[[fold]])$sample,
+    row = dimnames(cnn_patches_scaled[[fold]])$row,
+    col = dimnames(cnn_patches_scaled[[fold]])$col,
+    predictor = c(
+      cnn_dataset$predictor_names,
+      "terrestrial_mask"
+    )
+  )
+
+  cnn_patches_with_mask[[fold]] = fold_patches
+}
+
+# Check dimensions
+lapply(cnn_patches_with_mask, dim)
+```
+Continuous predictors look good. Let's continue to one-hot encoding categorical variables.
+
+```{r}
+# Identify fold 1 training samples
+fold = 1
+train_indices = which(cnn_fold_assignments != fold)
+
+# Count categories in each categorical predictor
+cnn_category_summary = lapply(
+  cnn_categorical_indices,
+  function(predictor_index) {
+
+    values = cnn_patches_with_mask[[fold]][
+      train_indices, , , predictor_index
+    ]
+
+    mask = cnn_terrestrial_mask[train_indices, , ]
+
+    observed_values = values[
+      mask & !is.na(values) & is.finite(values)
+    ]
+
+    data.frame(
+      n_categories = length(unique(observed_values)),
+      n_missing = sum(
+        mask & (is.na(values) | !is.finite(values))
+      )
+    )
+  }
+)
+
+# Combine results
+cnn_category_summary = data.frame(
+  predictor = cnn_dataset$categorical_predictors,
+  do.call(rbind, cnn_category_summary),
+  row.names = NULL
+)
+
+cnn_category_summary
+
+# Estimate total number of one-hot channels
+sum(cnn_category_summary$n_categories)
+```
+
+Soil atlas has too many categories. Let's just remove it for now. We can try converting it into a distance matrix in later CNNs by using some kind of semantic similarity. The groups are really more like descriptions rather than clear cut categories with a lot of the categories probably overlapping in a biologically meaningful sense.
+
+```{r}
+# Exclude Soil Atlas from the CNN categorical predictors
+cnn_categorical_predictors = setdiff(
+  cnn_dataset$categorical_predictors,
+  "TE_Soil_Atlas"
+)
+
+# Identify retained categorical predictor indices
+cnn_categorical_indices = match(
+  cnn_categorical_predictors,
+  cnn_dataset$predictor_names
+)
+
+# Identify channels to retain
+cnn_retained_indices = c(
+  cnn_continuous_indices,
+  cnn_categorical_indices,
+  match("terrestrial_mask", dimnames(cnn_patches_with_mask[[1]])$predictor)
+)
+
+# Remove Soil Atlas from each fold
+cnn_patches_selected = lapply(
+  cnn_patches_with_mask,
+  function(patches) {
+    patches[, , , cnn_retained_indices, drop = FALSE]
+  }
+)
+
+# Update predictor names
+cnn_selected_predictor_names = c(
+  cnn_dataset$continuous_predictors,
+  cnn_categorical_predictors,
+  "terrestrial_mask"
+)
+
+# Check dimensions and names
+lapply(cnn_patches_selected, dim)
+
+dimnames(cnn_patches_selected[[1]])$predictor
+```
+Category levels for all 5 folds.
+
+```{r}
+# Identify categorical channel positions in the selected arrays
+# We removed soil atlas which shifted the indices
+cnn_categorical_channel_indices = match(
+  cnn_categorical_predictors,
+  dimnames(cnn_patches_selected[[1]])$predictor
+)
+
+# Initialize storage for categorical levels
+cnn_category_levels = vector("list", length = 5)
+
+# Identify category levels using training samples in each fold
+for (fold in 1:5) {
+
+  # Identify training samples
+  train_indices = which(cnn_fold_assignments != fold)
+
+  # Initialize fold-level storage
+  fold_levels = vector(
+    "list",
+    length(cnn_categorical_channel_indices)
+  )
+
+  names(fold_levels) = cnn_categorical_predictors
+
+  # Extract category levels for each predictor
+  for (j in seq_along(cnn_categorical_channel_indices)) {
+
+    predictor_index = cnn_categorical_channel_indices[j]
+
+    values = cnn_patches_selected[[fold]][
+      train_indices, , , predictor_index
+    ]
+
+    mask = cnn_terrestrial_mask[train_indices, , ]
+
+    observed_values = values[
+      mask & !is.na(values) & is.finite(values)
+    ]
+
+    fold_levels[[j]] = sort(unique(observed_values))
+  }
+
+  cnn_category_levels[[fold]] = fold_levels
+}
+
+# Summarize category counts across folds
+cnn_category_level_counts = do.call(
+  rbind,
+  lapply(1:5, function(fold) {
+
+    data.frame(
+      fold = fold,
+      predictor = cnn_categorical_predictors,
+      n_categories = lengths(cnn_category_levels[[fold]])
+    )
+  })
+)
+
+cnn_category_level_counts
+```
+Channels are not always consistent across folds, but that's expected because some channels might not exist in that fold. We need to keep channels the same across folds for the CNN.
+
+```{r}
+# Initialize common category levels
+cnn_common_category_levels = vector(
+  "list",
+  length(cnn_categorical_predictors)
+)
+
+names(cnn_common_category_levels) = cnn_categorical_predictors
+
+# Combine category levels across training folds
+for (j in seq_along(cnn_categorical_predictors)) {
+
+  predictor = cnn_categorical_predictors[j]
+
+  cnn_common_category_levels[[j]] = sort(unique(
+    unlist(
+      lapply(
+        cnn_category_levels,
+        function(x) x[[predictor]]
+      )
+    )
+  ))
+}
+
+# Summarize common category levels
+cnn_common_category_counts = data.frame(
+  predictor = cnn_categorical_predictors,
+  n_categories = lengths(cnn_common_category_levels)
+)
+
+cnn_common_category_counts
+
+# Calculate total one-hot channels
+sum(cnn_common_category_counts$n_categories)
+
+# Calculate total CNN input channels
+cnn_total_channels = 17 +
+  sum(cnn_common_category_counts$n_categories) +
+  1
+
+cnn_total_channels
+```
+
+We can now start one-hot encoding.
+
+```{r}
+# Generate names for all one-hot channels
+cnn_onehot_channel_names = unlist(
+  lapply(
+    cnn_categorical_predictors,
+    function(predictor) {
+
+      categories = cnn_common_category_levels[[predictor]]
+
+      paste(
+        predictor,
+        make.names(as.character(categories), unique = TRUE),
+        sep = "__"
+      )
+    }
+  ),
+  use.names = FALSE
+)
+
+# Define final CNN channel names
+cnn_final_channel_names = c(
+  cnn_dataset$continuous_predictors,
+  cnn_onehot_channel_names,
+  "terrestrial_mask"
+)
+
+# Check channel count and unique names
+length(cnn_final_channel_names)
+
+anyDuplicated(cnn_final_channel_names)
+
+# Inspect channel names
+head(cnn_final_channel_names, 25)
+
+tail(cnn_final_channel_names, 10)
+
+# Initialize storage for one-hot encoded patches
+cnn_patches_onehot = vector("list", length = 5)
+
+# Encode categorical predictors for each fold
+for (fold in 1:5) {
+
+  # Allocate final CNN array
+  fold_patches = array(
+    0,
+    dim = c(609, 33, 33, cnn_total_channels)
+  )
+
+  # Copy standardized continuous predictors
+  fold_patches[, , , 1:17] = cnn_patches_selected[[fold]][
+    , , , 1:17
+  ]
+
+  # Initialize one-hot channel position
+  channel_index = 18
+
+  # One-hot encode each categorical predictor
+  for (j in seq_along(cnn_categorical_predictors)) {
+
+    predictor = cnn_categorical_predictors[j]
+
+    predictor_index = match(
+      predictor,
+      dimnames(cnn_patches_selected[[fold]])$predictor
+    )
+
+    # Extract categorical values
+    values = cnn_patches_selected[[fold]][
+      , , , predictor_index
+    ]
+
+    # Retrieve common category levels
+    categories = cnn_common_category_levels[[predictor]]
+
+    # Create one binary channel per category
+    for (category in categories) {
+
+      category_mask = values == category
+
+      # Treat missing values as zero
+      category_mask[is.na(category_mask)] = FALSE
+
+      fold_patches[, , , channel_index] = as.numeric(
+        category_mask
+      )
+
+      channel_index = channel_index + 1
+    }
+  }
+
+  # Add terrestrial mask as final channel
+  fold_patches[, , , cnn_total_channels] = as.numeric(
+    cnn_terrestrial_mask
+  )
+
+  # Assign channel names
+  dimnames(fold_patches) = list(
+    sample = dimnames(cnn_patches_selected[[fold]])$sample,
+    row = dimnames(cnn_patches_selected[[fold]])$row,
+    col = dimnames(cnn_patches_selected[[fold]])$col,
+    predictor = cnn_final_channel_names
+  )
+
+  # Store fold-specific array
+  cnn_patches_onehot[[fold]] = fold_patches
+
+  rm(fold_patches)
+
+  gc()
+}
+
+# Check dimensions
+lapply(cnn_patches_onehot, dim)
+```
+
+If this worked correctly. Each terrestrial pixel in every categorical predictor should only have one active channel and all other channels being 0. Basically, if there's land, terrestrial value should be 1. If there isn't land, terrestrial value should be 0 with all other categorical values being 0.
+
+```{r}
+# Initialize one-hot validation results
+cnn_onehot_validation = list()
+
+# Validate one-hot encoding across folds
+for (fold in 1:5) {
+
+  fold_results = data.frame(
+    fold = integer(),
+    predictor = character(),
+    terrestrial_pixels = integer(),
+    invalid_terrestrial_pixels = integer(),
+    nonzero_nonterrestrial_pixels = integer()
+  )
+
+  # Identify terrestrial pixels
+  mask = cnn_terrestrial_mask
+
+  # Track channel positions
+  channel_index = 18
+
+  # Validate each categorical predictor
+  for (predictor in cnn_categorical_predictors) {
+
+    # Number of categories for this predictor
+    n_categories = length(
+      cnn_common_category_levels[[predictor]]
+    )
+
+    # Identify its one-hot channels
+    channel_range = channel_index:(
+      channel_index + n_categories - 1
+    )
+
+    # Extract and sum one-hot channels
+    category_sums = apply(
+      cnn_patches_onehot[[fold]][
+        , , , channel_range, drop = FALSE
+      ],
+      c(1, 2, 3),
+      sum
+    )
+
+    # Count terrestrial pixels without exactly one active category
+    invalid_terrestrial = sum(
+      category_sums[mask] != 1
+    )
+
+    # Count non-terrestrial pixels with active categories
+    nonzero_nonterrestrial = sum(
+      category_sums[!mask] != 0
+    )
+
+    fold_results = rbind(
+      fold_results,
+      data.frame(
+        fold = fold,
+        predictor = predictor,
+        terrestrial_pixels = sum(mask),
+        invalid_terrestrial_pixels = invalid_terrestrial,
+        nonzero_nonterrestrial_pixels = nonzero_nonterrestrial
+      )
+    )
+
+    channel_index = channel_index + n_categories
+  }
+
+  cnn_onehot_validation[[fold]] = fold_results
+}
+
+# Combine validation results
+cnn_onehot_validation_summary = do.call(
+  rbind,
+  cnn_onehot_validation
+)
+
+cnn_onehot_validation_summary
+```
+
+One hot encoding looks correct based on terrestrial mask.
+
+Before saving, let's check:
+1. All five arrays have the expected dimensions.
+2. All values are finite (no NA, NaN, or Inf).
+3. The terrestrial mask channel contains only 0 and 1. Which should be true based on our one-hot encoding. This will just be a recheck for the continuous variables mostly.
+
+```{r}
+# Validate complete CNN arrays
+cnn_final_validation = data.frame(
+  fold = 1:5,
+  correct_dimensions = FALSE,
+  all_finite = FALSE,
+  valid_terrestrial_mask = FALSE
+)
+
+for (fold in 1:5) {
+
+  patches = cnn_patches_onehot[[fold]]
+
+  cnn_final_validation$correct_dimensions[fold] = identical(
+    dim(patches),
+    c(609L, 33L, 33L, 202L)
+  )
+
+  cnn_final_validation$all_finite[fold] = all(
+    is.finite(patches)
+  )
+
+  mask_values = patches[, , , 202]
+
+  cnn_final_validation$valid_terrestrial_mask[fold] = all(
+    mask_values %in% c(0, 1)
+  )
+}
+
+cnn_final_validation
+```
+
+Let's just check that the samples assignments match the MLP so that they're more comparable.
+
+```{r}
+mlp_fold_data = readRDS("../processed_data/MLP_fold_data.rds")
+
+names(mlp_fold_data)
+str(mlp_fold_data, max.level = 2)
+
+# Inspect sample IDs and taxon names in the MLP fold data
+for (fold in 1:5) {
+  cat("\nFold", fold, "\n")
+
+  cat("X_train sample IDs:\n")
+  print(head(rownames(mlp_fold_data[[fold]]$X_train)))
+
+  cat("X_val sample IDs:\n")
+  print(head(rownames(mlp_fold_data[[fold]]$X_val)))
+
+  cat("Y_train sample IDs:\n")
+  print(head(rownames(mlp_fold_data[[fold]]$Y_train)))
+
+  cat("Y_val sample IDs:\n")
+  print(head(rownames(mlp_fold_data[[fold]]$Y_val)))
+
+  cat("Taxon IDs:\n")
+  print(head(colnames(mlp_fold_data[[fold]]$Y_train)))
+}
+```
+
+```{r}
+# Load the shared spatial fold assignments
+sample_folds = read.csv(
+  "../processed_data/spatial_folds.csv",
+  stringsAsFactors = FALSE
+)
+
+# Check MLP-to-CNN sample alignment
+cnn_mlp_alignment = data.frame(
+  fold = 1:5,
+  train_samples_match = FALSE,
+  validation_samples_match = FALSE,
+  train_order_matches = FALSE,
+  validation_order_matches = FALSE,
+  taxon_columns_match = FALSE
+)
+
+for (fold in 1:5) {
+
+  mlp_train_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$X_train)
+  )
+
+  mlp_val_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$X_val)
+  )
+
+  mlp_train_ids = sample_folds$sample_number[mlp_train_indices]
+  mlp_val_ids = sample_folds$sample_number[mlp_val_indices]
+
+  cnn_train_ids = cnn_dataset$sample_folds$sample_number[
+    cnn_dataset$sample_folds$fold != fold
+  ]
+
+  cnn_val_ids = cnn_dataset$sample_folds$sample_number[
+    cnn_dataset$sample_folds$fold == fold
+  ]
+
+  cnn_mlp_alignment$train_samples_match[fold] = setequal(
+    mlp_train_ids,
+    cnn_train_ids
+  )
+
+  cnn_mlp_alignment$validation_samples_match[fold] = setequal(
+    mlp_val_ids,
+    cnn_val_ids
+  )
+
+  cnn_mlp_alignment$train_order_matches[fold] = identical(
+    mlp_train_ids,
+    cnn_train_ids
+  )
+
+  cnn_mlp_alignment$validation_order_matches[fold] = identical(
+    mlp_val_ids,
+    cnn_val_ids
+  )
+
+  cnn_mlp_alignment$taxon_columns_match[fold] = identical(
+    colnames(mlp_fold_data[[fold]]$Y_train),
+    colnames(mlp_fold_data[[fold]]$Y_val)
+  )
+}
+
+cnn_mlp_alignment
+```
+Samples match in order and fold assignment!
+
+Let's build the CNN folds directly from the MLP folds to keep the same X_train, X_val, Y_train, and Y_val for each fold.
+
+```{r}
+# Construct CNN train and validation datasets
+cnn_fold_data = vector("list", length = 5)
+
+for (fold in 1:5) {
+
+  train_ids = sample_folds$sample_number[
+    sample_folds$fold != fold
+  ]
+
+  val_ids = sample_folds$sample_number[
+    sample_folds$fold == fold
+  ]
+
+  cnn_sample_ids = dimnames(cnn_patches_onehot[[fold]])$sample
+
+  train_indices = match(train_ids, cnn_sample_ids)
+  val_indices = match(val_ids, cnn_sample_ids)
+
+  cnn_fold_data[[fold]] = list(
+    X_train = cnn_patches_onehot[[fold]][train_indices, , , , drop = FALSE],
+    X_val = cnn_patches_onehot[[fold]][val_indices, , , , drop = FALSE],
+    Y_train = mlp_fold_data[[fold]]$Y_train,
+    Y_val = mlp_fold_data[[fold]]$Y_val
+  )
+}
+```
+
+```{r}
+# Validate CNN fold datasets
+cnn_fold_validation = data.frame(
+  fold = 1:5,
+  train_dimensions_match = FALSE,
+  val_dimensions_match = FALSE,
+  train_samples_match = FALSE,
+  val_samples_match = FALSE,
+  response_dimensions_match = FALSE
+)
+
+for (fold in 1:5) {
+
+  cnn_fold_validation$train_dimensions_match[fold] = identical(
+    dim(cnn_fold_data[[fold]]$X_train),
+    c(
+      nrow(mlp_fold_data[[fold]]$X_train),
+      33L, 33L, 202L
+    )
+  )
+
+  cnn_fold_validation$val_dimensions_match[fold] = identical(
+    dim(cnn_fold_data[[fold]]$X_val),
+    c(
+      nrow(mlp_fold_data[[fold]]$X_val),
+      33L, 33L, 202L
+    )
+  )
+
+  cnn_fold_validation$train_samples_match[fold] = identical(
+    dimnames(cnn_fold_data[[fold]]$X_train)$sample,
+    rownames(mlp_fold_data[[fold]]$Y_train)
+  )
+
+  cnn_fold_validation$val_samples_match[fold] = identical(
+    dimnames(cnn_fold_data[[fold]]$X_val)$sample,
+    rownames(mlp_fold_data[[fold]]$Y_val)
+  )
+
+  cnn_fold_validation$response_dimensions_match[fold] = identical(
+    dim(cnn_fold_data[[fold]]$Y_train),
+    dim(mlp_fold_data[[fold]]$Y_train)
+  ) && identical(
+    dim(cnn_fold_data[[fold]]$Y_val),
+    dim(mlp_fold_data[[fold]]$Y_val)
+  )
+}
+
+cnn_fold_validation
+```
+Woops. I forgot that the sample names in the MLP are just integers of 1-N while the CNN has actual sample names like ausamfNNN. To actually do this check, we need to replace the MLP names.
+
+```{r}
+# Replace MLP response row names with actual sample IDs
+for (fold in 1:5) {
+
+  train_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$Y_train)
+  )
+
+  val_indices = as.integer(
+    rownames(mlp_fold_data[[fold]]$Y_val)
+  )
+
+  rownames(cnn_fold_data[[fold]]$Y_train) =
+    sample_folds$sample_number[train_indices]
+
+  rownames(cnn_fold_data[[fold]]$Y_val) =
+    sample_folds$sample_number[val_indices]
+}
+
+# Validate CNN fold datasets
+cnn_fold_validation = data.frame(
+  fold = 1:5,
+  train_dimensions_match = FALSE,
+  val_dimensions_match = FALSE,
+  train_samples_match = FALSE,
+  val_samples_match = FALSE,
+  response_dimensions_match = FALSE
+)
+
+for (fold in 1:5) {
+
+  cnn_fold_validation$train_dimensions_match[fold] = identical(
+    dim(cnn_fold_data[[fold]]$X_train),
+    c(nrow(mlp_fold_data[[fold]]$X_train), 33L, 33L, 202L)
+  )
+
+  cnn_fold_validation$val_dimensions_match[fold] = identical(
+    dim(cnn_fold_data[[fold]]$X_val),
+    c(nrow(mlp_fold_data[[fold]]$X_val), 33L, 33L, 202L)
+  )
+
+  cnn_fold_validation$train_samples_match[fold] = identical(
+    dimnames(cnn_fold_data[[fold]]$X_train)$sample,
+    rownames(cnn_fold_data[[fold]]$Y_train)
+  )
+
+  cnn_fold_validation$val_samples_match[fold] = identical(
+    dimnames(cnn_fold_data[[fold]]$X_val)$sample,
+    rownames(cnn_fold_data[[fold]]$Y_val)
+  )
+
+  cnn_fold_validation$response_dimensions_match[fold] = identical(
+    dim(cnn_fold_data[[fold]]$Y_train),
+    dim(mlp_fold_data[[fold]]$Y_train)
+  ) && identical(
+    dim(cnn_fold_data[[fold]]$Y_val),
+    dim(mlp_fold_data[[fold]]$Y_val)
+  )
+}
+
+cnn_fold_validation
+```
+
+It all looks good! Dimensions and sample order match. Let's save!
+
+```{r}
+# Save CNN fold datasets
+saveRDS(
+  cnn_fold_data,
+  "../processed_data/CNN_fold_data.rds"
+)
+
+# Save CNN preprocessing metadata
+cnn_preprocessing = list(
+  scaling_parameters = cnn_scaling_parameters,
+  category_levels = cnn_common_category_levels,
+  categorical_predictors = cnn_categorical_predictors,
+  continuous_predictors = cnn_dataset$continuous_predictors,
+  channel_names = cnn_final_channel_names,
+  terrestrial_mask_definition = "1 = terrestrial, 0 = outside terrestrial coverage",
+  patch_size = 33,
+  patch_radius = 16,
+  n_channels = 202,
+  sample_folds = cnn_dataset$sample_folds
+)
+
+saveRDS(
+  cnn_preprocessing,
+  "../processed_data/CNN_preprocessing.rds"
+)
+```
+

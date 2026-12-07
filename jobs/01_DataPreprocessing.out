@@ -1,234 +1,237 @@
 
 
 processing file: 01_DataPreprocessing.Rmd
-1/226                    
-2/226 [setup]            
-3/226                    
-4/226 [unnamed-chunk-1]  
-5/226                    
-6/226 [unnamed-chunk-2]  
-7/226                    
-8/226 [unnamed-chunk-3]  
-9/226                    
-10/226 [unnamed-chunk-4]  
-11/226 [unnamed-chunk-5]  
-12/226                    
-13/226 [unnamed-chunk-6]  
-14/226                    
-15/226 [unnamed-chunk-7]  
-16/226                    
-17/226 [unnamed-chunk-8]  
-18/226                    
-19/226 [unnamed-chunk-9]  
-20/226                    
-21/226 [unnamed-chunk-10] 
-22/226                    
-23/226 [unnamed-chunk-11] 
-24/226                    
-25/226 [unnamed-chunk-12] 
-26/226                    
-27/226 [unnamed-chunk-13] 
-28/226 [unnamed-chunk-14] 
-29/226                    
-30/226 [unnamed-chunk-15] 
-31/226                    
-32/226 [unnamed-chunk-16] 
-33/226                    
-34/226 [unnamed-chunk-17] 
-35/226                    
-36/226 [unnamed-chunk-18] 
-37/226                    
-38/226 [unnamed-chunk-19] 
-39/226                    
-40/226 [unnamed-chunk-20] 
-41/226                    
-42/226 [unnamed-chunk-21] 
-43/226                    
-44/226 [unnamed-chunk-22] 
-45/226 [unnamed-chunk-23] 
-46/226 [unnamed-chunk-24] 
-47/226                    
-48/226 [unnamed-chunk-25] 
-49/226                    
-50/226 [unnamed-chunk-26] 
-51/226 [unnamed-chunk-27] 
-52/226                    
-53/226 [unnamed-chunk-28] 
-54/226                    
-55/226 [unnamed-chunk-29] 
-56/226                    
-57/226 [unnamed-chunk-30] 
-58/226                    
-59/226 [unnamed-chunk-31] 
-60/226                    
-61/226 [unnamed-chunk-32] 
-62/226                    
-63/226 [unnamed-chunk-33] 
-64/226                    
-65/226 [unnamed-chunk-34] 
-66/226                    
-67/226 [unnamed-chunk-35] 
-68/226                    
-69/226 [unnamed-chunk-36] 
-70/226                    
-71/226 [unnamed-chunk-37] 
-72/226                    
-73/226 [unnamed-chunk-38] 
-74/226                    
-75/226 [unnamed-chunk-39] 
-76/226                    
-77/226 [unnamed-chunk-40] 
-78/226                    
-79/226 [unnamed-chunk-41] 
-80/226                    
-81/226 [unnamed-chunk-42] 
-82/226                    
-83/226 [unnamed-chunk-43] 
-84/226                    
-85/226 [unnamed-chunk-44] 
-86/226                    
-87/226 [unnamed-chunk-45] 
-88/226 [unnamed-chunk-46] 
-89/226 [unnamed-chunk-47] 
-90/226                    
-91/226 [unnamed-chunk-48] 
-92/226                    
-93/226 [unnamed-chunk-49] 
-94/226                    
-95/226 [unnamed-chunk-50] 
-96/226                    
-97/226 [unnamed-chunk-51] 
-98/226                    
-99/226 [unnamed-chunk-52] 
-100/226                    
-101/226 [unnamed-chunk-53] 
-102/226                    
-103/226 [unnamed-chunk-54] 
-104/226                    
-105/226 [unnamed-chunk-55] 
-106/226                    
-107/226 [unnamed-chunk-56] 
-108/226                    
-109/226 [unnamed-chunk-57] 
-110/226                    
-111/226 [unnamed-chunk-58] 
-112/226                    
-113/226 [unnamed-chunk-59] 
-114/226                    
-115/226 [unnamed-chunk-60] 
-116/226                    
-117/226 [unnamed-chunk-61] 
-118/226                    
-119/226 [unnamed-chunk-62] 
-120/226                    
-121/226 [unnamed-chunk-63] 
-122/226                    
-123/226 [unnamed-chunk-64] 
-124/226                    
-125/226 [unnamed-chunk-65] 
-126/226                    
-127/226 [unnamed-chunk-66] 
-128/226                    
-129/226 [unnamed-chunk-67] 
-130/226                    
-131/226 [unnamed-chunk-68] 
-132/226 [unnamed-chunk-69] 
-133/226                    
-134/226 [unnamed-chunk-70] 
-135/226                    
-136/226 [unnamed-chunk-71] 
-137/226                    
-138/226 [unnamed-chunk-72] 
-139/226                    
-140/226 [unnamed-chunk-73] 
-141/226                    
-142/226 [unnamed-chunk-74] 
-143/226                    
-144/226 [unnamed-chunk-75] 
-145/226                    
-146/226 [unnamed-chunk-76] 
-147/226                    
-148/226 [unnamed-chunk-77] 
-149/226                    
-150/226 [unnamed-chunk-78] 
-151/226                    
-152/226 [unnamed-chunk-79] 
-153/226                    
-154/226 [unnamed-chunk-80] 
-155/226                    
-156/226 [unnamed-chunk-81] 
-157/226 [unnamed-chunk-82] 
-158/226                    
-159/226 [unnamed-chunk-83] 
-160/226                    
-161/226 [unnamed-chunk-84] 
-162/226                    
-163/226 [unnamed-chunk-85] 
-164/226                    
-165/226 [unnamed-chunk-86] 
-166/226                    
-167/226 [unnamed-chunk-87] 
-168/226                    
-169/226 [unnamed-chunk-88] 
-170/226                    
-171/226 [unnamed-chunk-89] 
-172/226                    
-173/226 [unnamed-chunk-90] 
-174/226 [unnamed-chunk-91] 
-175/226                    
-176/226 [unnamed-chunk-92] 
-177/226                    
-178/226 [unnamed-chunk-93] 
-179/226 [unnamed-chunk-94] 
-180/226                    
-181/226 [unnamed-chunk-95] 
-182/226                    
-183/226 [unnamed-chunk-96] 
-184/226                    
-185/226 [unnamed-chunk-97] 
-186/226                    
-187/226 [unnamed-chunk-98] 
-188/226                    
-189/226 [unnamed-chunk-99] 
-190/226                    
-191/226 [unnamed-chunk-100]
-192/226                    
-193/226 [unnamed-chunk-101]
-194/226                    
-195/226 [unnamed-chunk-102]
-196/226                    
-197/226 [unnamed-chunk-103]
-198/226                    
-199/226 [unnamed-chunk-104]
-200/226                    
-201/226 [unnamed-chunk-105]
-202/226                    
-203/226 [unnamed-chunk-106]
-204/226                    
-205/226 [unnamed-chunk-107]
-206/226                    
-207/226 [unnamed-chunk-108]
-208/226                    
-209/226 [unnamed-chunk-109]
-210/226                    
-211/226 [unnamed-chunk-110]
-212/226                    
-213/226 [unnamed-chunk-111]
-214/226                    
-215/226 [unnamed-chunk-112]
-216/226                    
-217/226 [unnamed-chunk-113]
-218/226                    
-219/226 [unnamed-chunk-114]
-220/226                    
-221/226 [unnamed-chunk-115]
-222/226                    
-223/226 [unnamed-chunk-116]
-224/226                    
-225/226 [unnamed-chunk-117]
-226/226                    
+1/229                    
+2/229 [setup]            
+3/229                    
+4/229 [unnamed-chunk-1]  
+5/229                    
+6/229 [unnamed-chunk-2]  
+7/229                    
+8/229 [unnamed-chunk-3]  
+9/229                    
+10/229 [unnamed-chunk-4]  
+11/229 [unnamed-chunk-5]  
+12/229                    
+13/229 [unnamed-chunk-6]  
+14/229                    
+15/229 [unnamed-chunk-7]  
+16/229                    
+17/229 [unnamed-chunk-8]  
+18/229                    
+19/229 [unnamed-chunk-9]  
+20/229                    
+21/229 [unnamed-chunk-10] 
+22/229                    
+23/229 [unnamed-chunk-11] 
+24/229                    
+25/229 [unnamed-chunk-12] 
+26/229                    
+27/229 [unnamed-chunk-13] 
+28/229 [unnamed-chunk-14] 
+29/229                    
+30/229 [unnamed-chunk-15] 
+31/229                    
+32/229 [unnamed-chunk-16] 
+33/229                    
+34/229 [unnamed-chunk-17] 
+35/229                    
+36/229 [unnamed-chunk-18] 
+37/229                    
+38/229 [unnamed-chunk-19] 
+39/229                    
+40/229 [unnamed-chunk-20] 
+41/229                    
+42/229 [unnamed-chunk-21] 
+43/229                    
+44/229 [unnamed-chunk-22] 
+45/229 [unnamed-chunk-23] 
+46/229 [unnamed-chunk-24] 
+47/229                    
+48/229 [unnamed-chunk-25] 
+49/229                    
+50/229 [unnamed-chunk-26] 
+51/229 [unnamed-chunk-27] 
+52/229                    
+53/229 [unnamed-chunk-28] 
+54/229                    
+55/229 [unnamed-chunk-29] 
+56/229                    
+57/229 [unnamed-chunk-30] 
+58/229                    
+59/229 [unnamed-chunk-31] 
+60/229                    
+61/229 [unnamed-chunk-32] 
+62/229                    
+63/229 [unnamed-chunk-33] 
+64/229                    
+65/229 [unnamed-chunk-34] 
+66/229                    
+67/229 [unnamed-chunk-35] 
+68/229                    
+69/229 [unnamed-chunk-36] 
+70/229                    
+71/229 [unnamed-chunk-37] 
+72/229                    
+73/229 [unnamed-chunk-38] 
+74/229                    
+75/229 [unnamed-chunk-39] 
+76/229                    
+77/229 [unnamed-chunk-40] 
+78/229                    
+79/229 [unnamed-chunk-41] 
+80/229                    
+81/229 [unnamed-chunk-42] 
+82/229                    
+83/229 [unnamed-chunk-43] 
+84/229                    
+85/229 [unnamed-chunk-44] 
+86/229                    
+87/229 [unnamed-chunk-45] 
+88/229                    
+89/229 [unnamed-chunk-46] 
+90/229                    
+91/229 [unnamed-chunk-47] 
+92/229 [unnamed-chunk-48] 
+93/229                    
+94/229 [unnamed-chunk-49] 
+95/229                    
+96/229 [unnamed-chunk-50] 
+97/229                    
+98/229 [unnamed-chunk-51] 
+99/229                    
+100/229 [unnamed-chunk-52] 
+101/229                    
+102/229 [unnamed-chunk-53] 
+103/229                    
+104/229 [unnamed-chunk-54] 
+105/229                    
+106/229 [unnamed-chunk-55] 
+107/229                    
+108/229 [unnamed-chunk-56] 
+109/229                    
+110/229 [unnamed-chunk-57] 
+111/229                    
+112/229 [unnamed-chunk-58] 
+113/229                    
+114/229 [unnamed-chunk-59] 
+115/229                    
+116/229 [unnamed-chunk-60] 
+117/229                    
+118/229 [unnamed-chunk-61] 
+119/229                    
+120/229 [unnamed-chunk-62] 
+121/229                    
+122/229 [unnamed-chunk-63] 
+123/229                    
+124/229 [unnamed-chunk-64] 
+125/229                    
+126/229 [unnamed-chunk-65] 
+127/229                    
+128/229 [unnamed-chunk-66] 
+129/229                    
+130/229 [unnamed-chunk-67] 
+131/229                    
+132/229 [unnamed-chunk-68] 
+133/229                    
+134/229 [unnamed-chunk-69] 
+135/229 [unnamed-chunk-70] 
+136/229                    
+137/229 [unnamed-chunk-71] 
+138/229                    
+139/229 [unnamed-chunk-72] 
+140/229                    
+141/229 [unnamed-chunk-73] 
+142/229                    
+143/229 [unnamed-chunk-74] 
+144/229                    
+145/229 [unnamed-chunk-75] 
+146/229                    
+147/229 [unnamed-chunk-76] 
+148/229                    
+149/229 [unnamed-chunk-77] 
+150/229                    
+151/229 [unnamed-chunk-78] 
+152/229                    
+153/229 [unnamed-chunk-79] 
+154/229                    
+155/229 [unnamed-chunk-80] 
+156/229                    
+157/229 [unnamed-chunk-81] 
+158/229                    
+159/229 [unnamed-chunk-82] 
+160/229 [unnamed-chunk-83] 
+161/229                    
+162/229 [unnamed-chunk-84] 
+163/229                    
+164/229 [unnamed-chunk-85] 
+165/229                    
+166/229 [unnamed-chunk-86] 
+167/229                    
+168/229 [unnamed-chunk-87] 
+169/229                    
+170/229 [unnamed-chunk-88] 
+171/229                    
+172/229 [unnamed-chunk-89] 
+173/229                    
+174/229 [unnamed-chunk-90] 
+175/229                    
+176/229 [unnamed-chunk-91] 
+177/229 [unnamed-chunk-92] 
+178/229                    
+179/229 [unnamed-chunk-93] 
+180/229                    
+181/229 [unnamed-chunk-94] 
+182/229 [unnamed-chunk-95] 
+183/229                    
+184/229 [unnamed-chunk-96] 
+185/229                    
+186/229 [unnamed-chunk-97] 
+187/229                    
+188/229 [unnamed-chunk-98] 
+189/229                    
+190/229 [unnamed-chunk-99] 
+191/229                    
+192/229 [unnamed-chunk-100]
+193/229                    
+194/229 [unnamed-chunk-101]
+195/229                    
+196/229 [unnamed-chunk-102]
+197/229                    
+198/229 [unnamed-chunk-103]
+199/229                    
+200/229 [unnamed-chunk-104]
+201/229                    
+202/229 [unnamed-chunk-105]
+203/229                    
+204/229 [unnamed-chunk-106]
+205/229                    
+206/229 [unnamed-chunk-107]
+207/229                    
+208/229 [unnamed-chunk-108]
+209/229                    
+210/229 [unnamed-chunk-109]
+211/229                    
+212/229 [unnamed-chunk-110]
+213/229                    
+214/229 [unnamed-chunk-111]
+215/229                    
+216/229 [unnamed-chunk-112]
+217/229                    
+218/229 [unnamed-chunk-113]
+219/229                    
+220/229 [unnamed-chunk-114]
+221/229                    
+222/229 [unnamed-chunk-115]
+223/229                    
+224/229 [unnamed-chunk-116]
+225/229                    
+226/229 [unnamed-chunk-117]
+227/229                    
+228/229 [unnamed-chunk-118]
+229/229                    
 output file: 01_DataPreprocessing.knit.md
 
-/cvmfs/soft.computecanada.ca/gentoo/2023/x86-64-v3/usr/bin/pandoc +RTS -K512m -RTS 01_DataPreprocessing.knit.md --to html4 --from markdown+autolink_bare_uris+tex_math_single_backslash --output 01_DataPreprocessing.html --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/pagebreak.lua --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/latex-div.lua --self-contained --variable bs3=TRUE --section-divs --template /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmd/h/default.html --no-highlight --variable highlightjs=1 --variable theme=bootstrap --mathjax --variable 'mathjax-url=https://mathjax.rstudio.com/latest/MathJax.js?config=TeX-AMS-MML_HTMLorMML' --include-in-header /tmp/RtmpYz2sZE/rmarkdown-str1c0bc22034585.html 
+/cvmfs/soft.computecanada.ca/gentoo/2023/x86-64-v3/usr/bin/pandoc +RTS -K512m -RTS 01_DataPreprocessing.knit.md --to html4 --from markdown+autolink_bare_uris+tex_math_single_backslash --output 01_DataPreprocessing.html --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/pagebreak.lua --lua-filter /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmarkdown/lua/latex-div.lua --self-contained --variable bs3=TRUE --section-divs --template /home/herna499/R/x86_64-pc-linux-gnu-library/4.6/rmarkdown/rmd/h/default.html --no-highlight --variable highlightjs=1 --variable theme=bootstrap --mathjax --variable 'mathjax-url=https://mathjax.rstudio.com/latest/MathJax.js?config=TeX-AMS-MML_HTMLorMML' --include-in-header /tmp/RtmpqQyHBY/rmarkdown-str3c137719223263.html 
 
 Output created: 01_DataPreprocessing.html
