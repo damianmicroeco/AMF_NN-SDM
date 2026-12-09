@@ -7,7 +7,7 @@ output: html_document
 
 In `03_CNNArchitectureTraining.Rmd`, we developed and evaluated a multi-output convolutional neural network (CNN) for modelling the distributions of Australian AMF. The selected baseline uses the original three-layer CNN architecture, 33 × 33 environmental patches, a dropout rate of 0.3, and weight decay of 0.001 which improved predictive performance over the original CNN. This updated CNN is the new baseline we will try to improve by engineering features from some of the categorical data as well as using phylogenetic distances and distance to coastline.
 
-Why phylogenetic distance instead of co-occurrence? Rather than using observed presence/absence of other taxa at a sample location as additional predictors because that might introduce data leakage, we will incorporate a fixed phylogenetic distance or similarity structure into the model.
+Why phylogenetic distance instead of co-occurrence? Instead of using observed presence/absence of other taxa at a sample location as additional predictors because that might introduce data leakage, we will incorporate a fixed phylogenetic distance or similarity structure into the model.
 
 We will use distance to the oceanic coastline as an additional continuous predictor. This may help the model distinguish coastal and inland environments and account for potential relationships between AMF distributions and proximity to the ocean. Negative values in the signed-distance representation will be set to exactly zero because the low precision of some of the original longitude-latitude coordinates placed the coordinate in the ocean after projection.
 
@@ -33,6 +33,7 @@ library(tidyr)
 library(ggplot2)
 library(torch)
 library(terra)
+library(readODS)
 ```
 
 ## 1. Load baseline data and model configuration.
@@ -111,21 +112,79 @@ category_level_summary = data.frame(
 category_level_summary
 ```
 
-```{r}
-# Inspect vegetation-related layers in the complete environmental cube
-complete_cube = rast("../processed_data/complete_cube.tif")
-
-vegetation_layers = grep(
-  "MVG|MVS",
-  names(complete_cube),
-  value = TRUE,
-  ignore.case = TRUE
-)
-
-vegetation_layers
-```
+All categorical predictors are present and level counts seem appropriate.
 
 ## 3. Develop categorical distance metrics.
+
+For the TERN soil groups, it's not entirely clear what the values correspond to. Based on the metadata page (https://portal.tern.org.au/metadata/15728dba-b49c-4da5-9073-13d8abe67d7c), the way the map was constructed would be in this GitHub repo: https://github.com/AusSoilsDSM/SLGA/tree/main
+
+The lookup table is supposed to be available at AusSoils DSM, but many of the links are broken (https://aussoilsdsm.esoil.io/slga-version-2-products/australian-soil-classification-map).
+
+Instead, I did find this appendix which is, to my eyes, identical to the color groups in the TE_Soil_GenericSoilGroups plot: https://egusphere.copernicus.org/preprints/2024/egusphere-2024-3731/egusphere-2024-3731-manuscript-version3.pdf?utm_source=chatgpt.com#page=29
+
+I am manually creating a lookup table to use for distance construction.
+```{r}
+## TE_GenericSoilGroups
+
+# Read the original TERN soil groups raster
+TE_Soil_GenericSoilGroups_original = rast(
+  "../raw_data/tern/Soil_GenericSoilGroups.tif"
+)
+
+# Inspect raster properties
+TE_Soil_GenericSoilGroups_original
+
+# Check data type and factor status
+datatype(TE_Soil_GenericSoilGroups_original)
+is.factor(TE_Soil_GenericSoilGroups_original)
+
+# Inspect embedded category levels
+levels(TE_Soil_GenericSoilGroups_original)
+
+# Inspect colour table, if present
+coltab(TE_Soil_GenericSoilGroups_original)
+
+# Calculate frequency of each stored value
+TE_GenericSoilGroups_frequency = freq(
+  TE_Soil_GenericSoilGroups_original
+)
+
+TE_GenericSoilGroups_frequency
+
+# I need to convert the values into categoricals to make it easier to map to the EGU soil classifications.
+
+# Get unique raster values
+soil_values = sort(unique(
+  values(TE_Soil_GenericSoilGroups_original)
+))
+
+# Create category lookup table
+soil_levels = data.frame(
+  ID = soil_values,
+  Soil_Group = as.character(soil_values)
+)
+
+# Assign categorical levels
+levels(TE_Soil_GenericSoilGroups_original) = soil_levels
+
+# Confirm categorical status
+is.factor(TE_Soil_GenericSoilGroups_original)
+
+# Plot categorical soil groups
+plot(
+  TE_Soil_GenericSoilGroups_original,
+  type = "classes",
+  main = "National Generic Soil Groups",
+  col = hcl.colors(
+    nrow(soil_levels),
+    palette = "Dark 3"
+  )
+)
+
+# Read in the soil group lookup table that we can then use to convert to semantic distances
+TE_GSG_lookup = read_ods("../metadata/GSG_lookup.ods", sheet = 2)
+```
+
 
 ## 4. Incorporate phylogenetic relationships.
 
